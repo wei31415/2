@@ -1,0 +1,23 @@
+{
+ "pid": 3334,
+ "region_idx": 1950,
+ "region_start": "126272668991488",
+ "region_size": "45613056",
+ "camera_matrix_off": 6082800,
+ "player_node_mo": null,
+ "camera_node_id": null,
+ "camera_node_mo": null,
+ "player_node_id": null,
+ "player_pos": [
+  -5864.909565086424,
+  320.7403564453125,
+  5941.151560661023
+ ],
+ "yaw_at_locate": -44.31,
+ "pitch_at_locate": -12.12,
+ "walk_delta": null,
+ "ts": "2026-11-04T12:58:07.788Z",
+ "tag": "vivo-vtable",
+ "cam_addr": 126272944989008,
+ "matrix_addr": 126272675041520
+}
