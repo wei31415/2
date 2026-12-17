@@ -94,7 +94,7 @@ CAM_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mrzh_
 BREAD_JSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mrzh_breadcrumbs.json")
 DENSE_JSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mrzh_breadcrumbs_dense.json")
 ARRIVE_TOL_M = 1.8      # 到达路点判定半径（米）——1.0 时疾跑容易绕过路点不切点，原地绕圈
-NEAR_ENGAGE_M = 5.0     # 周围 5m 内有怪立刻停步开火
+NEAR_ENGAGE_M = 7.0     # 周围 7m 内有怪就边退边打（拉起阈值）
 FIRE_RANGE_M = 20.0     # 到开火点后，清这个范围内的怪
 GAP_M = 5.0             # 相邻路线点距离超过此值视为跳跃/传送断点，不自动跨越
 RELOCK_M = 20.0         # 玩家离当前路线点超过此值 → 重新定位到最近点
@@ -1359,46 +1359,58 @@ def refresh_monsters(pid, monsters):
     return out
 
 
+def kite_worker(pid, cam, ch, mt, player, nav, stop):
+    """目标在 NEAR_ENGAGE_M(7m) 内：镜头仍由 aim_worker 锁怪，摇杆朝“可走标注点”里离怪更远的点后退；
+    拉开超过 NEAR_ENGAGE_M+1.5 才停止。独立线程、0.04s 一轮，开火期间也一直在跑。"""
+    was = False
+    while not stop.is_set():
+        try:
+            ppos = read_node_pos(pid, player)
+            tp = read_node_pos(pid, ch)
+            if ppos is not None and tp is not None:
+                dd = dist2d(tp, ppos)
+                if dd < NEAR_ENGAGE_M:
+                    if not was:
+                        print("   [拉扯] 目标 %.1fm < %.0fm：镜头锁定怪物，朝可走标注点后退" % (dd, NEAR_ENGAGE_M))
+                    was = True
+                    rp = kite_point(nav, ppos, tp) if nav is not None else None
+                    if rp is not None:
+                        bearing_away = math.degrees(math.atan2(rp[0] - ppos[0], rp[2] - ppos[2]))
+                    else:
+                        bearing_away = math.degrees(math.atan2(ppos[0] - tp[0], ppos[2] - tp[2]))
+                    c = cam_read(pid, cam)
+                    if c:
+                        phi = norm(bearing_away - c["yaw"])
+                        mt.stick(phi, None)
+                elif was and dd > NEAR_ENGAGE_M + 1.5:
+                    mt.stick_off(); was = False
+                    print("   [拉扯] 已拉开 >%.1fm，停止后退" % (NEAR_ENGAGE_M + 1.5))
+        except Exception:
+            pass
+        time.sleep(0.04)
+    mt.stick_off()
+
+
 def fight_target(pid, cam, ch, mt, timeout=60, player=None, kite=True, nav=None):
-    """锁定开火直到目标死亡/超时。
-    目标在 5m 内时（给了 player）：镜头继续锁定怪（正对），摇杆朝“标注可走关键点”里离怪更远的点退，
-    边退边打；找不到退点才退回纯远离怪方向。"""
+    """锁定开火直到目标死亡/超时；7m 内由独立的 kite_worker 线程边退边打（开火时也在跑）。"""
     ch.pop("arr", None)
     stop = threading.Event()
     stt = LockErr()
     ta = threading.Thread(target=aim_worker, args=(pid, cam, ch, mt, stt, stop), daemon=True)
     ta.start()
+    tk = None
+    if kite and player is not None:
+        tk = threading.Thread(target=kite_worker, args=(pid, cam, ch, mt, player, nav, stop), daemon=True)
+        tk.start()
     t0 = time.time(); dead = False
-    was_kiting = False
     while time.time() - t0 < timeout:
         if not alive(ch, pid):
             dead = True; break
-        if kite and player is not None:
-            try:
-                ppos = read_node_pos(pid, player)
-                tp = read_node_pos(pid, ch)
-                if ppos is not None and tp is not None:
-                    dd = dist2d(tp, ppos)
-                    if dd < NEAR_ENGAGE_M:
-                        if not was_kiting:
-                            print("   [拉扯] 目标 %.1fm < 5m：镜头锁定怪物，朝可走标注点后退" % dd)
-                        was_kiting = True
-                        rp = kite_point(nav, ppos, tp) if nav is not None else None
-                        if rp is not None:
-                            bearing_away = math.degrees(math.atan2(rp[0] - ppos[0], rp[2] - ppos[2]))
-                        else:
-                            bearing_away = math.degrees(math.atan2(ppos[0] - tp[0], ppos[2] - tp[2]))
-                        c = cam_read(pid, cam)
-                        if c:
-                            phi = norm(bearing_away - c["yaw"])
-                            mt.stick(phi, None)
-                    elif was_kiting:
-                        mt.stick_off(); was_kiting = False
-                        print("   [拉扯] 已拉开 >5m，停止后退")
-            except Exception:
-                pass
-        time.sleep(0.08)
-    stop.set(); ta.join(timeout=2.0)
+        time.sleep(0.05)
+    stop.set()
+    ta.join(timeout=2.0)
+    if tk is not None:
+        tk.join(timeout=2.0)
     mt.stick_off()
     mt.fire_up()
     return dead
