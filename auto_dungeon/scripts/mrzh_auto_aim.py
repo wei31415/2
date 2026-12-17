@@ -60,7 +60,9 @@ ANCHOR = (1400, 600)   # 视角拖拽点 (1920x1080)
 STICK_XY = (500, 790)  # 左下虚拟摇杆锚点 (1920x1080)
 FIRE_XY = (1720, 862)  # 开火键 (1920x1080)
 CHEST_IDX = 16         # 胸口骨骼索引
-BOSS_AIM_IDX = 18      # Boss 瞄准用的骨骼索引（2026-12-17 试打 18 号）
+BOSS_AIM_IDX = 18      # Boss 默认瞄准骨（未匹配的 BOSS 用）
+# 各 Boss 瞄准骨（2026-12-17 实测）：Boss1 m_11010 试 18 号；Boss2 m_11004（老鼠状，头在 4/5 号高位）先试 4 号
+BOSS_AIM_BY_NAME = {"m_11010": 18, "m_11004": 4}
 NEAR_EXCLUDE_M = 8.0   # 离玩家这么近的（小号）不当作目标
 DRY = "--dry" in sys.argv
 TOUCH_MEM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mrzh_touch_event.txt")
@@ -360,9 +362,17 @@ def node_aabb_center(pid, ch):
 
 
 def aim_point(pid, ch):
-    """瞄准点：普通怪用胸骨 CHEST_IDX(16)；Boss 用 BOSS_AIM_IDX(18)（arr 有 2s TTL 防过期）；
-    取不到时 Boss 退回 AABB 中心。"""
-    idx = BOSS_AIM_IDX if ch.get("boss") else CHEST_IDX
+    """瞄准点：普通怪用胸骨 CHEST_IDX(16)；Boss 按 BOSS_AIM_BY_NAME 选骨（m_11010→18, m_11004→4），
+    默认 BOSS_AIM_IDX；arr 有 2s TTL。取不到时 Boss 退回 AABB 中心。"""
+    if ch.get("boss"):
+        nm = (ch.get("name") or "").lower()
+        idx = BOSS_AIM_IDX
+        for k, v in BOSS_AIM_BY_NAME.items():
+            if nm.startswith(k):
+                idx = v
+                break
+    else:
+        idx = CHEST_IDX
     p = world_point(pid, ch, idx)
     if p is not None:
         return p
