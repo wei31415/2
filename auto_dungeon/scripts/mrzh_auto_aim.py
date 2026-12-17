@@ -933,14 +933,20 @@ def dnode(a, b):
     return math.hypot(a["x"] - b["x"], a["z"] - b["z"]) / 10.0
 
 
+NAV_VERSION = 5
+
+
 def build_nav(pts):
-    """密集点 → 1m 栅格稀疏关键点 + 邻接表 + 2D 网格索引 + 连通块。"""
-    keys = {}
-    nodes = []
-    raw = []
+    """密集点 → 2.5D 1m 栅格图（CSR 邻接，缓存友好）：
+    - 每个 (x/1m, z/1m, y/2m) 格一个节点（每格只留代表点）；
+    - 边：8 邻格内（高差 ≤1.5m、平面距 ≤1.6m）+ 原录制顺序相邻（≤GAP_M，保连通）；
+    - XZ 网格索引用于最近点查询；预计算连通分量。"""
+    from array import array
+    keys = {}; nodes = []; raw = []
     for p in pts:
-        k = (int(math.floor(p["x"] / NAV_CELL)), int(math.floor(p["z"] / NAV_CELL)),
-             int(math.floor((p.get("y") or 0) / 20)))
+        ix = int(math.floor(p["x"] / NAV_CELL)); iz = int(math.floor(p["z"] / NAV_CELL))
+        iy = int(math.floor((p.get("y") or 0) / 20))
+        k = (ix, iz, iy)
         nid = keys.get(k)
         if nid is None:
             nid = len(nodes); keys[k] = nid
@@ -948,27 +954,28 @@ def build_nav(pts):
         raw.append(nid)
     n = len(nodes)
     adj = [set() for _ in range(n)]
-    seq_edges = set()
     for a, b in zip(raw, raw[1:]):
         if a != b and dnode(nodes[a], nodes[b]) <= GAP_M:
             adj[a].add(b); adj[b].add(a)
-            seq_edges.add((min(a, b), max(a, b)))
     grid = {}
     for i, nd in enumerate(nodes):
-        k = (int(math.floor(nd["x"] / NAV_CELL)), int(math.floor(nd["z"] / NAV_CELL)))
-        grid.setdefault(k, []).append(i)
+        grid.setdefault((int(math.floor(nd["x"] / NAV_CELL)), int(math.floor(nd["z"] / NAV_CELL))), []).append(i)
     for i, nd in enumerate(nodes):
         ix = int(math.floor(nd["x"] / NAV_CELL)); iz = int(math.floor(nd["z"] / NAV_CELL))
-        for dx in range(-2, 3):
-            for dz in range(-2, 3):
+        for dx in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                if dx == 0 and dz == 0:
+                    continue
                 for j in grid.get((ix + dx, iz + dz), ()):
-                    if j <= i:
+                    if abs(nd["y"] - nodes[j]["y"]) > 15:    # 1.5m 高差内才连（防穿楼板）
                         continue
-                    if abs(nd["y"] - nodes[j]["y"]) > 40:   # 4m 高度差内才连
-                        continue
-                    if dnode(nd, nodes[j]) <= NAV_LINK_M:
+                    if dnode(nd, nodes[j]) <= 1.6:
                         adj[i].add(j); adj[j].add(i)
-    adjl = [[(j, dnode(nodes[i], nodes[j])) for j in adj[i]] for i in range(n)]
+    start = array("i", [0]); ids = array("i"); ws = array("f")
+    for i in range(n):
+        for j in adj[i]:
+            ids.append(j); ws.append(dnode(nodes[i], nodes[j]))
+        start.append(len(ids))
     comp = [-1] * n; cid = 0
     for i in range(n):
         if comp[i] >= 0:
@@ -976,11 +983,35 @@ def build_nav(pts):
         stack = [i]; comp[i] = cid
         while stack:
             u = stack.pop()
-            for v, w in adjl[u]:
+            for e in range(start[u], start[u + 1]):
+                v = ids[e]
                 if comp[v] < 0:
                     comp[v] = cid; stack.append(v)
         cid += 1
-    return {"nodes": nodes, "adj": adjl, "grid": grid, "comp": comp, "ncomp": cid}
+    return {"nodes": nodes, "start": start, "ids": ids, "ws": ws, "grid": grid, "comp": comp, "ncomp": cid}
+
+
+def load_or_build_nav(pts, sig=""):
+    """带磁盘缓存（pickle）的建图：数据文件大小/mtime/点数变了自动重建。"""
+    import pickle, hashlib
+    cache = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mrzh_nav_cache.pkl")
+    key = "%d|%s|%d" % (NAV_VERSION, sig, len(pts))
+    h = hashlib.md5(key.encode()).hexdigest()
+    try:
+        with open(cache, "rb") as f:
+            c = pickle.load(f)
+        if c.get("h") == h and c.get("nav"):
+            return c["nav"]
+    except Exception:
+        pass
+    nav = build_nav(pts)
+    try:
+        with open(cache, "wb") as f:
+            pickle.dump({"h": h, "nav": nav}, f)
+        print("导航图已缓存:", cache)
+    except Exception as e:
+        print("  (nav 缓存写失败)", e)
+    return nav
 
 
 def nav_nearest(nav, pos):
@@ -1008,9 +1039,10 @@ def nav_nearest(nav, pos):
 
 def nav_astar(nav, sid, gid, max_expand=30000):
     import heapq
-    nodes = nav["nodes"]; adj = nav["adj"]
+    nodes = nav["nodes"]; start = nav["start"]; ids = nav["ids"]; wts = nav["ws"]
+    gx = nodes[gid]["x"]; gz = nodes[gid]["z"]
     def h(i):
-        return math.hypot(nodes[i]["x"] - nodes[gid]["x"], nodes[i]["z"] - nodes[gid]["z"]) / 10.0
+        return math.hypot(nodes[i]["x"] - gx, nodes[i]["z"] - gz) / 10.0
     openh = [(h(sid), 0.0, sid)]
     g = {sid: 0.0}; parent = {sid: -1}; closed = set(); exp = 0
     while openh:
@@ -1026,10 +1058,11 @@ def nav_astar(nav, sid, gid, max_expand=30000):
         exp += 1
         if exp > max_expand:
             return None
-        for v, w in adj[u]:
+        for e in range(start[u], start[u + 1]):
+            v = ids[e]
             if v in closed:
                 continue
-            ng = gc + w
+            ng = gc + wts[e]
             if ng < g.get(v, 1e30):
                 g[v] = ng; parent[v] = u
                 heapq.heappush(openh, (ng + h(v), ng, v))
@@ -1065,6 +1098,31 @@ def nav_simplify(nav, path, corridor=1.5):
             best = j; j += 1
         out.append(P[best]); i = best
     return out
+
+
+def nav_lookahead(route, ri, ppos, look_m=2.2):
+    """纯追踪：从玩家在 route[ri-1]→route[ri] 段的投影起，沿折线前进 look_m 米的点。"""
+    a = route[ri - 1] if ri > 0 else ppos
+    b = route[ri]
+    ax, az = a[0], a[2]; bx, bz = b[0], b[2]; px, pz = ppos[0], ppos[2]
+    dx, dz = bx - ax, bz - az
+    L2 = dx * dx + dz * dz
+    if L2 > 1e-9:
+        t = max(0.0, min(1.0, ((px - ax) * dx + (pz - az) * dz) / L2))
+    else:
+        t = 1.0
+    qx = ax + dx * t; qz = az + dz * t
+    rem = look_m * 10.0
+    i = ri
+    while True:
+        bb = route[i]
+        seg = math.hypot(bb[0] - qx, bb[2] - qz)
+        if seg >= rem or i == len(route) - 1:
+            f = min(1.0, rem / seg) if seg > 1e-9 else 1.0
+            return (qx + (bb[0] - qx) * f, bb[1], qz + (bb[2] - qz) * f)
+        rem -= seg
+        qx, qz = bb[0], bb[2]
+        i += 1
 
 
 def kite_point(nav, ppos, tp, max_ply=4.0):
@@ -1228,8 +1286,13 @@ def run_pass(exclude):
         print("minitouch not available (no touchscreen responded)"); return
     mt = MT()
 
-    nav = build_nav(pts)
-    print("导航图: %d 关键点 / %d 连通块" % (len(nav["nodes"]), nav["ncomp"]))
+    try:
+        _st = os.stat(route_path()); _sig = "%d|%d" % (_st.st_size, int(_st.st_mtime))
+    except Exception:
+        _sig = ""
+    nav = load_or_build_nav(pts, _sig)
+    print("导航图: %d 关键点 / %d 边 / %d 连通块 (CSR+缓存)" % (
+        len(nav["nodes"]), len(nav["ids"]), nav["ncomp"]))
     tick = 0
     route = None
     route_ri = 0
@@ -1340,13 +1403,14 @@ def run_pass(exclude):
             print("  (偏离路线 → 重新规划)")
             route = None; last_p = None
             continue
-        bearing = math.degrees(math.atan2(wp[0] - ppos[0], wp[2] - ppos[2]))
+        tgt = nav_lookahead(route, route_ri, ppos, 2.2)   # 纯追踪前瞻点
+        bearing = math.degrees(math.atan2(tgt[0] - ppos[0], tgt[2] - ppos[2]))
         if last_p is None or dist2d(last_p, ppos) > 0.3:
             last_p = ppos
             stuck_t = time.time()
-        elif time.time() - stuck_t > 2.0:
+        elif time.time() - stuck_t > 1.2:
             c0 = cam_read(pid, cam)
-            print("  [卡住] 2s 没挪动 ppos=(%.1f,%.1f) wp=(%.1f,%.1f) d=%.1fm yaw=%s phi≈%s stick_down=%s stick_phi=%s r=%s" % (
+            print("  [卡住] 1.2s 没挪动 ppos=(%.1f,%.1f) wp=(%.1f,%.1f) d=%.1fm yaw=%s phi≈%s stick_down=%s stick_phi=%s r=%s" % (
                 ppos[0] / 10, ppos[2] / 10, wp[0] / 10, wp[2] / 10, d,
                 "%.1f" % c0["yaw"] if c0 else "?",
                 "%.1f" % norm(bearing - c0["yaw"]) if c0 else "?",
