@@ -35,6 +35,9 @@ html,body{margin:0;height:100%;background:#0d1218;color:#dfe8f0;font:14px "Micro
   <label><input type="checkbox" id="onlydense"> 只看密集</label>
   <button id="fit">适应窗口</button>
   <span style="color:#7b8fa3" id="range"></span>
+  <label id="addui" style="display:none"><input type="checkbox" id="addmode" checked> 点击添加</label>
+  <label id="fireui" style="display:none"><input type="checkbox" id="firemode"> 开火点</label>
+  <button id="undoBtn" style="display:none">撤销最后添加</button>
 </div>
 <canvas id="cv"></canvas>
 <div id="tip"></div>
@@ -47,6 +50,7 @@ let W=0,H=0,DPR=Math.max(1,window.devicePixelRatio||1);
 let cx=0,cz=0,sc=1;
 let linesOn=true, onlyDense=false;
 let hover=null, drag=null;
+let addMode=false, fireMode=false, _downX=0, _downY=0, _clickTimer=null;
 
 function resize(){
   W=innerWidth; H=innerHeight-46;
@@ -143,8 +147,27 @@ cv.addEventListener('mousemove', e=>{
     tip.innerHTML='#'+p.seq+' · '+p.type+(p.dense?' (dense)':'')+'<br>X '+p.x.toFixed(2)+'  Z '+p.z.toFixed(2)+' m'+(p.y!=null?'  Y '+p.y.toFixed(1):'')+'<br>'+(p.yaw!=null?'yaw '+p.yaw+'° ':'')+(p.time||'');
   } else tip.style.display='none';
 });
-cv.addEventListener('mousedown', e=>{ drag={x:e.clientX,y:e.clientY}; });
+cv.addEventListener('mousedown', e=>{ _downX=e.clientX; _downY=e.clientY; drag={x:e.clientX,y:e.clientY}; });
 window.addEventListener('mouseup', ()=>{ drag=null; });
+cv.addEventListener('click', e=>{
+  if(!addMode) return;
+  if(e.detail>1) return;
+  if(Math.hypot(e.clientX-_downX, e.clientY-_downY) > 5) return;
+  const r=cv.getBoundingClientRect(); const sx=e.clientX-r.left, sy=e.clientY-r.top;
+  const [wx,wz]=s2w(sx,sy);
+  const type = fireMode ? 'fire' : 'path';
+  if(_clickTimer) clearTimeout(_clickTimer);
+  _clickTimer=setTimeout(()=>{
+    _clickTimer=null;
+    fetch('/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({x:wx,z:wz,type:type})})
+      .then(r=>r.json()).then(d=>{
+        if(d.ok && d.rec){
+          PTS.push({seq:d.rec.seq, x:d.rec.x/10, z:d.rec.z/10, y:d.rec.y/10, type:d.rec.type, dense:false, yaw:null, time:d.rec.time});
+          draw();
+        }
+      }).catch(()=>{});
+  }, 250);
+});
 cv.addEventListener('mouseleave', ()=>{ hover=null; tip.style.display='none'; draw(); });
 cv.addEventListener('wheel', e=>{
   e.preventDefault();
@@ -154,7 +177,10 @@ cv.addEventListener('wheel', e=>{
   cx=wx-(sx-W/2)/sc; cz=wz-(sy-H/2)/sc;
   draw();
 },{passive:false});
-cv.addEventListener('dblclick', fit);
+cv.addEventListener('dblclick', e=>{
+  if(_clickTimer){ clearTimeout(_clickTimer); _clickTimer=null; return; }
+  fit();
+});
 document.getElementById('lines').addEventListener('change', e=>{ linesOn=e.target.checked; draw(); });
 document.getElementById('onlydense').addEventListener('change', e=>{ onlyDense=e.target.checked; draw(); });
 document.getElementById('fit').addEventListener('click', fit);
@@ -249,6 +275,14 @@ async function _poll(){
   setTimeout(_poll, 1000);
 }
 _poll();
+document.getElementById('addui').style.display='';
+document.getElementById('fireui').style.display='';
+document.getElementById('undoBtn').style.display='';
+document.getElementById('addmode').addEventListener('change', e=>{ addMode=e.target.checked; });
+document.getElementById('firemode').addEventListener('change', e=>{ fireMode=e.target.checked; });
+document.getElementById('undoBtn').addEventListener('click', ()=>{ fetch('/undo',{method:'POST'}).then(r=>r.json()); });
+addMode = document.getElementById('addmode').checked;
+document.getElementById('hint').textContent = '滚轮=缩放  左键拖动=平移  单击=添加点  双击=适应  （X→右，Z→下）';
 """
 
 
@@ -260,6 +294,55 @@ def render_html(pts, live=False):
 
 def run_live(inp, port, open_browser=True):
     import http.server, threading, webbrowser, time
+
+    LOCK = threading.Lock()
+
+    def _load_db():
+        try:
+            with open(inp, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {"version": 1, "points": []}
+
+    def _save_db(db):
+        tmp = inp + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(db, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, inp)
+
+    def _add_point(xm, zm, typ):
+        with LOCK:
+            db = _load_db()
+            pts = db.setdefault("points", [])
+            y = 0.0; best = None
+            for q in pts:
+                if q.get("x") is None or q.get("z") is None:
+                    continue
+                dd = (q["x"] - xm * 10.0) ** 2 + (q["z"] - zm * 10.0) ** 2
+                if best is None or dd < best:
+                    best = dd; y = q.get("y", 0.0) or 0.0
+            seq = 1
+            for q in pts:
+                sq = q.get("seq") or 0
+                if sq >= seq:
+                    seq = sq + 1
+            rec = {"seq": seq, "type": typ, "dense": False,
+                   "x": round(xm * 10.0, 2), "y": round(float(y), 2), "z": round(zm * 10.0, 2),
+                   "time": time.strftime("%H:%M:%S"), "manual": True}
+            pts.append(rec)
+            _save_db(db)
+            return rec, len(pts)
+
+    def _undo_last():
+        with LOCK:
+            db = _load_db()
+            pts = db.setdefault("points", [])
+            for i in range(len(pts) - 1, -1, -1):
+                if pts[i].get("manual"):
+                    r = pts.pop(i)
+                    _save_db(db)
+                    return r, len(pts)
+            return None, len(pts)
 
     class H(http.server.BaseHTTPRequestHandler):
         def _send(self, code, ctype, body):
@@ -280,6 +363,34 @@ def run_live(inp, port, open_browser=True):
                     pts = []
                 self._send(200, "application/json; charset=utf-8",
                            json.dumps(pts, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            else:
+                self._send(404, "text/plain", b"not found")
+
+        def do_POST(self):
+            try:
+                n = int(self.headers.get("Content-Length", "0") or 0)
+                body = self.rfile.read(min(n, 1 << 16)) if n > 0 else b"{}"
+                data = json.loads((body.decode("utf-8") or "{}"))
+            except Exception:
+                data = {}
+            if self.path == "/add":
+                try:
+                    xm = float(data.get("x")); zm = float(data.get("z"))
+                    typ = data.get("type", "path")
+                    if typ not in ("path", "fire"):
+                        typ = "path"
+                    rec, cnt = _add_point(xm, zm, typ)
+                    print("[add] %s #%d (%.2f, %.2f)m  共 %d 点" % (typ, rec["seq"], xm, zm, cnt), flush=True)
+                    self._send(200, "application/json; charset=utf-8",
+                               json.dumps({"ok": True, "rec": rec, "count": cnt}, ensure_ascii=False).encode("utf-8"))
+                except Exception as e:
+                    self._send(400, "application/json", json.dumps({"ok": False, "err": str(e)}).encode("utf-8"))
+            elif self.path == "/undo":
+                r, cnt = _undo_last()
+                if r:
+                    print("[undo] 删除 #%d (%.2f, %.2f)m  共 %d 点" % (r.get("seq", 0), r["x"] / 10, r["z"] / 10, cnt), flush=True)
+                self._send(200, "application/json; charset=utf-8",
+                           json.dumps({"ok": r is not None, "removed": r, "count": cnt}, ensure_ascii=False).encode("utf-8"))
             else:
                 self._send(404, "text/plain", b"not found")
 
