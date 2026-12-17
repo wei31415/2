@@ -77,7 +77,7 @@ _CAM_CACHE = {"pid": 0, "cam": 0}   # 同一进程内缓存相机对象地址，
 CAM_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mrzh_cam_cache.json")
 BREAD_JSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mrzh_breadcrumbs.json")
 DENSE_JSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mrzh_breadcrumbs_dense.json")
-ARRIVE_TOL_M = 1.0      # 到达路点/开火点的判定半径（米）——密集面包屑步距约 0.8m
+ARRIVE_TOL_M = 1.8      # 到达路点判定半径（米）——1.0 时疾跑容易绕过路点不切点，原地绕圈
 NEAR_ENGAGE_M = 5.0     # 周围 5m 内有怪立刻停步开火
 FIRE_RANGE_M = 20.0     # 到开火点后，清这个范围内的怪
 GAP_M = 5.0             # 相邻路线点距离超过此值视为跳跃/传送断点，不自动跨越
@@ -1477,6 +1477,7 @@ def run_pass(exclude):
     last_p = None
     stuck_t = time.time()
     last_move_log = 0.0
+    yaw_per_px = YAW_PER_PX   # 镜头转向增益（运行时自适应校准）
     bad_mons = set()
     wait_n = 0
     print(">>> 自动寻路打怪开始 <<<")
@@ -1610,14 +1611,21 @@ def run_pass(exclude):
         # 让镜头（人物朝向）正对下一个路点，才能疾跑
         yerr = norm(bearing - c["yaw"])
         if abs(yerr) > TURN_TOL_DEG:
-            # 每次只转 <= ~20°，转完等相机响应再重读，避免连续 swipe 排队导致转圈/过冲
-            dx = max(-110, min(110, yerr / YAW_PER_PX))
+            # 每次只转 <= ~20°，转完等相机响应再重读；并用实测 Δyaw/px 在线校准增益（防左右摆动）
+            dx = max(-110, min(110, yerr / yaw_per_px))
             if abs(dx) >= 0.7:
+                y0 = c["yaw"]
                 mt.swipe(dx, 0)
-                time.sleep(0.15)
+                time.sleep(0.18)
                 c = cam_read(pid, cam) or c
+                moved = norm(c["yaw"] - y0)
+                if abs(dx) >= 12 and abs(moved) > 0.8 and moved * dx > 0:
+                    g = moved / dx
+                    if 0.05 <= g <= 0.6:
+                        yaw_per_px = yaw_per_px * 0.7 + g * 0.3
         phi = norm(bearing - c["yaw"])
-        ok_stick = mt.stick(phi, None)   # 对准后 phi≈0 → 摇杆半径 360 前推 = 疾跑
+        # 快到路点就减速走（90），避免高速冲过路点、在路点周围转圈
+        ok_stick = mt.stick(phi, 90 if d < 3.0 else None)
         if not ok_stick:
             print("  [输入] mt.stick 发送失败 → 重连 minitouch")
             mt.stick_off(); mt._drop()
