@@ -60,6 +60,7 @@ ANCHOR = (1400, 600)   # 视角拖拽点 (1920x1080)
 STICK_XY = (500, 790)  # 左下虚拟摇杆锚点 (1920x1080)
 FIRE_XY = (1720, 862)  # 开火键 (1920x1080)
 CHEST_IDX = 16         # 胸口骨骼索引
+BOSS_AIM_IDX = 18      # Boss 瞄准用的骨骼索引（2026-12-17 试打 18 号）
 NEAR_EXCLUDE_M = 8.0   # 离玩家这么近的（小号）不当作目标
 DRY = "--dry" in sys.argv
 TOUCH_MEM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mrzh_touch_event.txt")
@@ -359,9 +360,10 @@ def node_aabb_center(pid, ch):
 
 
 def aim_point(pid, ch):
-    """瞄准点：优先胸口骨 CHEST_IDX（Boss 也锁胸骨，arr 已按 2s TTL 刷新防过期）；
+    """瞄准点：普通怪用胸骨 CHEST_IDX(16)；Boss 用 BOSS_AIM_IDX(18)（arr 有 2s TTL 防过期）；
     取不到时 Boss 退回 AABB 中心。"""
-    p = world_point(pid, ch, CHEST_IDX)
+    idx = BOSS_AIM_IDX if ch.get("boss") else CHEST_IDX
+    p = world_point(pid, ch, idx)
     if p is not None:
         return p
     if ch.get("boss"):
