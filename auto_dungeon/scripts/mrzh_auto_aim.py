@@ -289,33 +289,87 @@ def cam_cache_ok(pid, base, cam):
         return False
 
 
-def scan_chars(pid, base, regs):
+XAN_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mrzh_xan_cache.json")
+
+
+def load_xan_cache():
+    try:
+        with open(XAN_CACHE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_xan_cache(pid, base, xans):
+    try:
+        with open(XAN_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"pid": pid, "base": base, "xans": xans, "ts": time.time()}, f)
+    except Exception as e:
+        print("  (写 XAN 缓存失败)", e)
+
+
+def _parse_char(pid, xan):
+    """由一个 XAnimationComponent 地址解析角色（id/位置/尺寸/node/ms）；不符合条件返回 None。"""
+    ms = r_u64(kread(pid, xan + 0xc8, 8))
+    if not (0x1000000000 < ms < 0x800000000000):
+        return None
+    node = r_u64(kread(pid, ms + 0x40, 8))
+    if not (0x1000000000 < node < 0x800000000000):
+        return None
+    b = kread(pid, node - 16, 0x30)
+    if len(b) != 0x30 or not b.startswith(b"\x0e\x01\x22\x00\x00\x00"):
+        return None
+    nid = struct.unpack_from("<I", b, 6)[0]
+    pos = struct.unpack_from("<3f", b, 32)
+    if abs(pos[0]) < 1 and abs(pos[1]) < 1 and abs(pos[2]) < 1:
+        return None  # 只剔除 (0,0,0) 占位节点
+    ab = kread(pid, node + 292, 48)
+    if len(ab) != 48:
+        return None
+    f = struct.unpack("<12f", ab)
+    size = (f[0] - f[3], f[1] - f[4], f[2] - f[5])
+    if not (8 <= size[1] <= 30 and 3 <= size[0] <= 45 and 3 <= size[2] <= 45):
+        # 非人形尺寸：只有已知巨型 Boss（m_11010 第一只大 Boss / m_11004）放行
+        nm = monster_name(model_path(pid, {"ms": ms})).lower()
+        if not nm.startswith(BOSS_NAME_PREFIXES):
+            return None
+    return {"id": nid, "pos": pos, "size": size, "node": node, "ms": ms}
+
+
+def scan_chars(pid, base, regs, fast=True):
+    """扫角色。
+    fast=True：先验证上次的 XAN 地址缓存（读 8 字节校验 vptr，和相机缓存一个思路）。
+    全部缓存地址都还有效 → 直接用（快）；否则回退全量 scan_ptr 并更新缓存。
+    CLI 加 --full-scan 可强制全量。"""
+    if fast and "--full-scan" not in sys.argv:
+        cache = load_xan_cache()
+        if cache.get("pid") == pid and cache.get("base") == base:
+            old = cache.get("xans") or []
+            good = []
+            for a in old:
+                try:
+                    if r_u64(kread(pid, a, 8)) == base + XAN_OFF:
+                        good.append(a)
+                except Exception:
+                    pass
+            if old and len(good) == len(old):
+                out = []
+                for xan in good:
+                    ch = _parse_char(pid, xan)
+                    if ch is not None:
+                        out.append(ch)
+                print("  [快扫] XAN 缓存命中 %d/%d → 角色 %d" % (len(good), len(old), len(out)))
+                return out
+            if good:
+                print("  [快扫] XAN 缓存部分失效 %d/%d → 回退全量扫描" % (len(good), len(old)))
+    hit_list = scan_ptr(pid, regs, base + XAN_OFF)
     out = []
-    for xan in scan_ptr(pid, regs, base + XAN_OFF):
-        ms = r_u64(kread(pid, xan + 0xc8, 8))
-        if not (0x1000000000 < ms < 0x800000000000):
-            continue
-        node = r_u64(kread(pid, ms + 0x40, 8))
-        if not (0x1000000000 < node < 0x800000000000):
-            continue
-        b = kread(pid, node - 16, 0x30)
-        if len(b) != 0x30 or not b.startswith(b"\x0e\x01\x22\x00\x00\x00"):
-            continue
-        nid = struct.unpack_from("<I", b, 6)[0]
-        pos = struct.unpack_from("<3f", b, 32)
-        if abs(pos[0]) < 1 and abs(pos[1]) < 1 and abs(pos[2]) < 1:
-            continue  # 只剔除 (0,0,0) 占位节点；不再按距原点<10m过滤（会漏掉原点附近的怪）
-        ab = kread(pid, node + 292, 48)
-        if len(ab) != 48:
-            continue
-        f = struct.unpack("<12f", ab)
-        size = (f[0] - f[3], f[1] - f[4], f[2] - f[5])
-        if not (8 <= size[1] <= 30 and 3 <= size[0] <= 45 and 3 <= size[2] <= 45):
-            # 非人形尺寸：只有已知巨型 Boss（m_11010 第一只大 Boss / m_11004）放行
-            nm = monster_name(model_path(pid, {"ms": ms})).lower()
-            if not nm.startswith(BOSS_NAME_PREFIXES):
-                continue
-        out.append({"id": nid, "pos": pos, "size": size, "node": node, "ms": ms})
+    for xan in hit_list:
+        ch = _parse_char(pid, xan)
+        if ch is not None:
+            out.append(ch)
+    save_xan_cache(pid, base, hit_list)
+    print("  [全量] XAN 命中 %d → 角色 %d（缓存已更新）" % (len(hit_list), len(out)))
     return out
 
 
