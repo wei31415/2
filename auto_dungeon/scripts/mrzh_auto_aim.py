@@ -61,8 +61,9 @@ STICK_XY = (500, 790)  # 左下虚拟摇杆锚点 (1920x1080)
 FIRE_XY = (1720, 862)  # 开火键 (1920x1080)
 CHEST_IDX = 16         # 胸口骨骼索引
 BOSS_AIM_IDX = 18      # Boss 默认瞄准骨（未匹配的 BOSS 用）
-# 各 Boss 瞄准骨（2026-12-17 实测）：Boss1 m_11010 试 18 号；Boss2 m_11004（老鼠状，头在 4/5 号高位）先试 4 号
-BOSS_AIM_BY_NAME = {"m_11010": 18, "m_11004": 4}
+# 各 Boss 瞄准骨（2026-12-17 实测）：Boss1 m_11010→18；Boss2 m_11004 老鼠状：4/5 是两只脚，头在脚之间
+# → 先试 33 号（离 4/5 中点最近、x 在两只脚之间）；不行换 35 / 31
+BOSS_AIM_BY_NAME = {"m_11010": 18, "m_11004": 33}
 NEAR_EXCLUDE_M = 8.0   # 离玩家这么近的（小号）不当作目标
 DRY = "--dry" in sys.argv
 TOUCH_MEM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mrzh_touch_event.txt")
