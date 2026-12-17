@@ -193,6 +193,61 @@ def scan_ptr_iter(pid, regs, value):
             off += n
 
 
+def scan_ptr_device(pid, value, timeout=180):
+    """设备端 pclient scan：一次 adb 调用，在设备里遍历 rw scudo:primary 段按 8 字节对齐找 value。
+    返回命中地址列表；pclient 不支持 scan（旧版）时返回 None，由调用方回退主机扫描。"""
+    try:
+        p = subprocess.run([ADB, "-s", DEV, "shell",
+                            "/data/local/tmp/pclient scan %d %x" % (pid, value)],
+                           capture_output=True, timeout=timeout)
+    except Exception:
+        return None
+    txt = p.stdout.decode("latin1", "ignore")
+    if not txt.startswith("#scan-v1"):
+        return None
+    hits = []
+    for ln in txt.splitlines():
+        ln = ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        try:
+            hits.append(int(ln, 16))
+        except Exception:
+            pass
+    return hits
+
+
+def kbatch(pid, reqs, timeout=120):
+    """批量小读取：一次 adb shell 调 pclient batch 读多个 (addr, n)，返回 bytes 列表（失败项 b""，整体失败 None）。"""
+    if not reqs:
+        return []
+    inp = "".join("%x %x\n" % (int(a), int(n)) for a, n in reqs).encode("ascii")
+    try:
+        p = subprocess.run([ADB, "-s", DEV, "shell", "/data/local/tmp/pclient batch %d" % pid],
+                           input=inp, capture_output=True, timeout=timeout)
+    except Exception:
+        return None
+    lines = []
+    for ln in p.stdout.decode("latin1", "ignore").splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        if ln == "-" or all(ch in "0123456789abcdefABCDEF" for ch in ln):
+            lines.append(ln)
+    if len(lines) < len(reqs):
+        return None
+    out = []
+    for ln in lines[:len(reqs)]:
+        if ln == "-":
+            out.append(b"")
+        else:
+            try:
+                out.append(bytes.fromhex(ln))
+            except Exception:
+                out.append(b"")
+    return out
+
+
 def is_mat64(b):
     if len(b) != 64:
         return False
@@ -336,6 +391,56 @@ def _parse_char(pid, xan):
     return {"id": nid, "pos": pos, "size": size, "node": node, "ms": ms}
 
 
+def _parse_chars_batch(pid, xans):
+    """批量版 _parse_char：每个 XAN 的多步 kread 合并成 4 次 pclient batch（大幅减少 adb 往返）。"""
+    if not xans:
+        return []
+
+    def _fallback():
+        return [ch for ch in (_parse_char(pid, x) for x in xans) if ch]
+
+    r = kbatch(pid, [(x + 0xc8, 8) for x in xans])
+    if r is None:
+        return _fallback()
+    ms = [r_u64(b) for b in r]
+    cand = [(i, ms[i]) for i in range(len(xans)) if 0x1000000000 < ms[i] < 0x800000000000]
+    r = kbatch(pid, [(mv + 0x40, 8) for _, mv in cand])
+    if r is None:
+        return _fallback()
+    nodes = [r_u64(b) for b in r]
+    cand2 = [(cand[k][0], cand[k][1], nodes[k]) for k in range(len(cand))
+             if 0x1000000000 < nodes[k] < 0x800000000000]
+    r = kbatch(pid, [(nd - 16, 0x30) for _, _, nd in cand2])
+    if r is None:
+        return _fallback()
+    cand3 = []
+    for k, (i, mv, nd) in enumerate(cand2):
+        b = r[k]
+        if len(b) != 0x30 or not b.startswith(b"\x0e\x01\x22\x00\x00\x00"):
+            continue
+        nid = struct.unpack_from("<I", b, 6)[0]
+        pos = struct.unpack_from("<3f", b, 32)
+        if abs(pos[0]) < 1 and abs(pos[1]) < 1 and abs(pos[2]) < 1:
+            continue
+        cand3.append((i, mv, nd, nid, pos))
+    r = kbatch(pid, [(nd + 292, 48) for _, _, nd, _, _ in cand3])
+    if r is None:
+        return _fallback()
+    out = []
+    for k, (i, mv, nd, nid, pos) in enumerate(cand3):
+        ab = r[k]
+        if len(ab) != 48:
+            continue
+        f = struct.unpack("<12f", ab)
+        size = (f[0] - f[3], f[1] - f[4], f[2] - f[5])
+        if not (8 <= size[1] <= 30 and 3 <= size[0] <= 45 and 3 <= size[2] <= 45):
+            nm = monster_name(model_path(pid, {"ms": mv})).lower()
+            if not nm.startswith(BOSS_NAME_PREFIXES):
+                continue
+        out.append({"id": nid, "pos": pos, "size": size, "node": nd, "ms": mv})
+    return out
+
+
 def scan_chars(pid, base, regs, fast=True):
     """扫角色。
     fast=True：先验证上次的 XAN 地址缓存（读 8 字节校验 vptr，和相机缓存一个思路）。
@@ -346,28 +451,31 @@ def scan_chars(pid, base, regs, fast=True):
         if cache.get("pid") == pid and cache.get("base") == base:
             old = cache.get("xans") or []
             good = []
-            for a in old:
-                try:
-                    if r_u64(kread(pid, a, 8)) == base + XAN_OFF:
+            rb = kbatch(pid, [(a, 8) for a in old])
+            if rb is not None:
+                for a, b in zip(old, rb):
+                    if r_u64(b) == base + XAN_OFF:
                         good.append(a)
-                except Exception:
-                    pass
+            else:
+                for a in old:
+                    try:
+                        if r_u64(kread(pid, a, 8)) == base + XAN_OFF:
+                            good.append(a)
+                    except Exception:
+                        pass
             if old and len(good) == len(old):
-                out = []
-                for xan in good:
-                    ch = _parse_char(pid, xan)
-                    if ch is not None:
-                        out.append(ch)
+                out = _parse_chars_batch(pid, good)
                 print("  [快扫] XAN 缓存命中 %d/%d → 角色 %d" % (len(good), len(old), len(out)))
                 return out
             if good:
                 print("  [快扫] XAN 缓存部分失效 %d/%d → 回退全量扫描" % (len(good), len(old)))
-    hit_list = scan_ptr(pid, regs, base + XAN_OFF)
-    out = []
-    for xan in hit_list:
-        ch = _parse_char(pid, xan)
-        if ch is not None:
-            out.append(ch)
+    hit_list = scan_ptr_device(pid, base + XAN_OFF)
+    if hit_list is not None:
+        print("  [设备端] pclient scan 命中 XAN %d" % len(hit_list))
+    else:
+        hit_list = scan_ptr(pid, regs, base + XAN_OFF)
+        print("  [主机] scan_ptr 命中 XAN %d" % len(hit_list))
+    out = _parse_chars_batch(pid, hit_list)
     save_xan_cache(pid, base, hit_list)
     print("  [全量] XAN 命中 %d → 角色 %d（缓存已更新）" % (len(hit_list), len(out)))
     return out
