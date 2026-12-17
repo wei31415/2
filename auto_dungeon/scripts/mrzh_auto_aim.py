@@ -16,11 +16,24 @@
 #       -> 排除玩家(离相机最近) 和贴身小号(<8m) -> 最近的人形怪作为目标
 #       -> 读目标胸口骨骼(idx16)世界坐标 -> 算 yaw/pitch -> minitouch 触点1滑屏闭环瞄准
 #       -> minitouch 触点2 在 (1720,862) 长按开火 -> 目标失效(节点消失) 则换下一个
-import os, sys, time, math, socket, struct, subprocess, threading, json, re
+import os, sys, time, math, socket, struct, subprocess, threading, json, re, queue
 
-# --------- 详细日志：每行带时间戳，同时追加写入 mrzh_auto_aim.log ---------
+# --------- 详细日志：每行带时间戳写 mrzh_auto_aim.log；控制台输出走后台线程，避免控制台被选中/阻塞时卡住主逻辑 ---------
 LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mrzh_auto_aim.log")
 _print = print
+_logq = queue.Queue()
+
+
+def _console_writer():
+    while True:
+        s = _logq.get()
+        try:
+            _print(s)
+        except Exception:
+            pass
+
+
+threading.Thread(target=_console_writer, daemon=True).start()
 
 
 def log(*args, **kw):
@@ -31,7 +44,10 @@ def log(*args, **kw):
             f.write(line + "\n")
     except Exception:
         pass
-    _print(line, **kw)
+    try:
+        _logq.put_nowait(line)
+    except Exception:
+        pass
 
 
 print = log
@@ -123,7 +139,7 @@ def kread(pid, addr, n):
         try:
             o = subprocess.run([ADB, "-s", DEV, "exec-out",
                                 "/data/local/tmp/pclient read %d %x %d" % (pid, addr, n)],
-                               capture_output=True, timeout=120).stdout
+                               capture_output=True, timeout=20).stdout
             if len(o) == n:
                 return o
         except Exception:
@@ -876,11 +892,20 @@ def aim_worker(pid, cam, ch, mt, st, stop):
     burst_until = 0.0
     next_tap = 0.0
     taps = 0
+    last_ok = time.time()
+    warned = False
     while not stop.is_set():
         c = cam_read(pid, cam)
         if not c:
+            if not warned and time.time() - last_ok > 2.0:
+                print("   [瞄准] 相机连续 %.1fs 读不到（卡顿/被挡?）" % (time.time() - last_ok))
+                warned = True
             time.sleep(0.02)
             continue
+        if warned:
+            print("   [瞄准] 相机恢复读取")
+            warned = False
+        last_ok = time.time()
         tp = aim_point(pid, ch)
         if tp is None:
             time.sleep(0.02)
