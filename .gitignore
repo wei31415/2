@@ -1,0 +1,7 @@
+﻿__pycache__/
+*.pyc
+*.log
+*.tmp
+*.bak
+mrzh_cam_cache.json
+mrzh_touch_event.txt
