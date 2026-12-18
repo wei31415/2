@@ -116,6 +116,200 @@ int main(int argc, char **argv)
         fprintf(stderr, "scan regions=%d bytes=%llu hits=%d fails=%d\n", nreg, total, hitc, fails);
         return 0;
     }
+    if (!strcmp(argv[1], "scan4")) {
+        // 设备端 4 字节扫描: pclient scan4 <pid> <val(0xhex|dec)> [chunk-mb]，按 4 字节对齐找 uint32
+        if (argc < 4) { fprintf(stderr, "scan4 needs pid value\n"); return 1; }
+        int pid = atoi(argv[2]);
+        uint32_t pat = (uint32_t)strtoull(argv[3], 0, 0);
+        size_t chunk = 16u << 20;
+        if (argc >= 5) {
+            unsigned long mb = strtoul(argv[4], 0, 10);
+            if (mb >= 1 && mb <= 64) chunk = (size_t)mb << 20;
+        }
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%d/maps", pid);
+        FILE *mf = fopen(path, "r");
+        if (!mf) { fprintf(stderr, "open %s failed: %s\n", path, strerror(errno)); return 2; }
+        unsigned char *buf = malloc(chunk);
+        if (!buf) { fprintf(stderr, "malloc failed\n"); fclose(mf); return 1; }
+        int nreg = 0, hitc = 0, fails = 0;
+        unsigned long long total = 0;
+        char line[1024];
+        printf("#scan4-v1\n");
+        fflush(stdout);
+        while (fgets(line, sizeof(line), mf)) {
+            unsigned long long s = 0, e = 0;
+            char perms[16] = {0};
+            if (sscanf(line, "%llx-%llx %15s", &s, &e, perms) != 3) continue;
+            if (strncmp(perms, "rw", 2) != 0) continue;
+            if (!strstr(line, "scudo:primary")) continue;
+            if (e <= s) continue;
+            nreg++;
+            for (unsigned long long a = s; a < e; ) {
+                size_t n = (size_t)((e - a < (unsigned long long)chunk) ? (e - a) : (unsigned long long)chunk);
+                struct memreq q = { pid, 0, (uint64_t)a, (uint64_t)(uintptr_t)buf, (uint64_t)n, 0 };
+                int r = ioctl(fd, IOCTL_READ, &q);
+                if (r == 0) {
+                    total += n;
+                    for (size_t i = 0; i + 4 <= n; i += 4) {
+                        uint32_t v;
+                        memcpy(&v, buf + i, 4);
+                        if (v == pat) { printf("%llx\n", (unsigned long long)(a + i)); hitc++; }
+                    }
+                } else {
+                    fails++;
+                }
+                a += n;
+            }
+        }
+        fclose(mf);
+        free(buf);
+        fprintf(stderr, "scan4 regions=%d bytes=%llu hits=%d fails=%d\n", nreg, total, hitc, fails);
+        return 0;
+    }
+    if (!strcmp(argv[1], "scan2")) {
+        // 设备端 2 字节扫描: pclient scan2 <pid> <val(0xhex|dec)> [chunk-mb]，按 2 字节对齐找 uint16
+        if (argc < 4) { fprintf(stderr, "scan2 needs pid value\n"); return 1; }
+        int pid = atoi(argv[2]);
+        uint16_t pat = (uint16_t)strtoull(argv[3], 0, 0);
+        size_t chunk = 16u << 20;
+        if (argc >= 5) {
+            unsigned long mb = strtoul(argv[4], 0, 10);
+            if (mb >= 1 && mb <= 64) chunk = (size_t)mb << 20;
+        }
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%d/maps", pid);
+        FILE *mf = fopen(path, "r");
+        if (!mf) { fprintf(stderr, "open %s failed: %s\n", path, strerror(errno)); return 2; }
+        unsigned char *buf = malloc(chunk);
+        if (!buf) { fprintf(stderr, "malloc failed\n"); fclose(mf); return 1; }
+        int nreg = 0, hitc = 0, fails = 0;
+        unsigned long long total = 0;
+        char line[1024];
+        printf("#scan2-v1\n");
+        fflush(stdout);
+        while (fgets(line, sizeof(line), mf)) {
+            unsigned long long s = 0, e = 0;
+            char perms[16] = {0};
+            if (sscanf(line, "%llx-%llx %15s", &s, &e, perms) != 3) continue;
+            if (strncmp(perms, "rw", 2) != 0) continue;
+            if (!strstr(line, "scudo:primary")) continue;
+            if (e <= s) continue;
+            nreg++;
+            for (unsigned long long a = s; a < e; ) {
+                size_t n = (size_t)((e - a < (unsigned long long)chunk) ? (e - a) : (unsigned long long)chunk);
+                struct memreq q = { pid, 0, (uint64_t)a, (uint64_t)(uintptr_t)buf, (uint64_t)n, 0 };
+                int r = ioctl(fd, IOCTL_READ, &q);
+                if (r == 0) {
+                    total += n;
+                    for (size_t i = 0; i + 2 <= n; i += 2) {
+                        uint16_t v;
+                        memcpy(&v, buf + i, 2);
+                        if (v == pat) { printf("%llx\n", (unsigned long long)(a + i)); hitc++; }
+                    }
+                } else {
+                    fails++;
+                }
+                a += n;
+            }
+        }
+        fclose(mf);
+        free(buf);
+        fprintf(stderr, "scan2 regions=%d bytes=%llu hits=%d fails=%d\n", nreg, total, hitc, fails);
+        return 0;
+    }
+    if (!strcmp(argv[1], "scan4all")) {
+        // 设备端 4 字节扫描（所有 rw 段，不限 scudo）：pclient scan4all <pid> <val>
+        if (argc < 4) { fprintf(stderr, "scan4all needs pid value\n"); return 1; }
+        int pid = atoi(argv[2]);
+        uint32_t pat = (uint32_t)strtoull(argv[3], 0, 0);
+        size_t chunk = 16u << 20;
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%d/maps", pid);
+        FILE *mf = fopen(path, "r");
+        if (!mf) { fprintf(stderr, "open %s failed: %s\n", path, strerror(errno)); return 2; }
+        unsigned char *buf = malloc(chunk);
+        if (!buf) { fprintf(stderr, "malloc failed\n"); fclose(mf); return 1; }
+        int nreg = 0, hitc = 0, fails = 0;
+        unsigned long long total = 0;
+        char line[1024];
+        printf("#scan4all-v1\n");
+        fflush(stdout);
+        while (fgets(line, sizeof(line), mf)) {
+            unsigned long long s = 0, e = 0;
+            char perms[16] = {0};
+            if (sscanf(line, "%llx-%llx %15s", &s, &e, perms) != 3) continue;
+            if (strncmp(perms, "rw", 2) != 0) continue;
+            if (e <= s) continue;
+            nreg++;
+            for (unsigned long long a = s; a < e; ) {
+                size_t n = (size_t)((e - a < (unsigned long long)chunk) ? (e - a) : (unsigned long long)chunk);
+                struct memreq q = { pid, 0, (uint64_t)a, (uint64_t)(uintptr_t)buf, (uint64_t)n, 0 };
+                int r = ioctl(fd, IOCTL_READ, &q);
+                if (r == 0) {
+                    total += n;
+                    for (size_t i = 0; i + 4 <= n; i += 4) {
+                        uint32_t v;
+                        memcpy(&v, buf + i, 4);
+                        if (v == pat) { printf("%llx\n", (unsigned long long)(a + i)); hitc++; }
+                    }
+                } else {
+                    fails++;
+                }
+                a += n;
+            }
+        }
+        fclose(mf);
+        free(buf);
+        fprintf(stderr, "scan4all regions=%d bytes=%llu hits=%d fails=%d\n", nreg, total, hitc, fails);
+        return 0;
+    }
+    if (!strcmp(argv[1], "scanany")) {
+        // 设备端 4 字节扫描（任意字节对齐，所有 rw 段）：pclient scanany <pid> <val>
+        if (argc < 4) { fprintf(stderr, "scanany needs pid value\n"); return 1; }
+        int pid = atoi(argv[2]);
+        uint32_t pat = (uint32_t)strtoull(argv[3], 0, 0);
+        size_t chunk = 16u << 20;
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%d/maps", pid);
+        FILE *mf = fopen(path, "r");
+        if (!mf) { fprintf(stderr, "open %s failed: %s\n", path, strerror(errno)); return 2; }
+        unsigned char *buf = malloc(chunk);
+        if (!buf) { fprintf(stderr, "malloc failed\n"); fclose(mf); return 1; }
+        int nreg = 0, hitc = 0, fails = 0;
+        unsigned long long total = 0;
+        char line[1024];
+        printf("#scanany-v1\n");
+        fflush(stdout);
+        while (fgets(line, sizeof(line), mf)) {
+            unsigned long long s = 0, e = 0;
+            char perms[16] = {0};
+            if (sscanf(line, "%llx-%llx %15s", &s, &e, perms) != 3) continue;
+            if (strncmp(perms, "rw", 2) != 0) continue;
+            if (e <= s) continue;
+            nreg++;
+            for (unsigned long long a = s; a < e; ) {
+                size_t n = (size_t)((e - a < (unsigned long long)chunk) ? (e - a) : (unsigned long long)chunk);
+                struct memreq q = { pid, 0, (uint64_t)a, (uint64_t)(uintptr_t)buf, (uint64_t)n, 0 };
+                int r = ioctl(fd, IOCTL_READ, &q);
+                if (r == 0) {
+                    total += n;
+                    for (size_t i = 0; i + 4 <= n; i += 1) {
+                        uint32_t v;
+                        memcpy(&v, buf + i, 4);
+                        if (v == pat) { printf("%llx\n", (unsigned long long)(a + i)); hitc++; }
+                    }
+                } else {
+                    fails++;
+                }
+                a += n;
+            }
+        }
+        fclose(mf);
+        free(buf);
+        fprintf(stderr, "scanany regions=%d bytes=%llu hits=%d fails=%d\n", nreg, total, hitc, fails);
+        return 0;
+    }
     if (!strcmp(argv[1], "batch")) {
         // 批量读: stdin 每行 "<addr-hex> <size-hex>"；每条请求输出一行十六进制数据，失败输出 "-"。
         if (argc < 3) { fprintf(stderr, "batch needs pid\n"); return 1; }
