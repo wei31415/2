@@ -14,7 +14,7 @@
   3  去指定点等 15 怪刷新并清掉
   ...  （其余阶段后续按文档逐层实现）
 """
-import os, sys, time, math, json, subprocess, importlib.util, re, threading
+import os, sys, time, math, json, subprocess, importlib.util, re, threading, struct
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("mrzh_auto_aim", os.path.join(HERE, "mrzh_auto_aim.py"))
@@ -154,6 +154,265 @@ class Kbd:
             pass
 
 
+# ---------------- PC 客户端窗口（lifeafter.exe）输入：PostMessageW 鼠标消息（需管理员） ----------------
+try:
+    import ctypes
+    import ctypes.wintypes as _wt
+    _u32 = ctypes.windll.user32
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
+    try:
+        _u32.PostMessageW.argtypes = [_wt.HWND, _wt.UINT, _wt.WPARAM, _wt.LPARAM]
+        _u32.PostMessageW.restype = _wt.BOOL
+        _u32.GetClientRect.argtypes = [_wt.HWND, ctypes.POINTER(_wt.RECT)]
+        _u32.GetClientRect.restype = _wt.BOOL
+    except Exception:
+        pass
+except Exception:
+    _u32 = None
+
+PC_WIN_CLASS = "G66Win32Window"
+PC_TITLE_KEY = "明日之后"
+G_PC_WINS = {}
+
+
+def is_admin():
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def list_pc_windows():
+    """枚举 lifeafter PC 客户端窗口（可见、class G66Win32Window、标题含 明日之后）。"""
+    if _u32 is None:
+        return []
+    res = []
+    EP = ctypes.WINFUNCTYPE(_wt.BOOL, _wt.HWND, _wt.LPARAM)
+
+    def cb(h, l):
+        try:
+            if _u32.IsWindowVisible(h):
+                b = ctypes.create_unicode_buffer(512); _u32.GetWindowTextW(h, b, 512)
+                if PC_TITLE_KEY in b.value and " - " in b.value:
+                    c = ctypes.create_unicode_buffer(128); _u32.GetClassNameW(h, c, 128)
+                    if c.value == PC_WIN_CLASS:
+                        pid = _wt.DWORD(); _u32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+                        res.append({"hwnd": int(h), "title": b.value, "pid": pid.value})
+        except Exception:
+            pass
+        return True
+
+    _u32.EnumWindows(EP(cb), 0)
+    return res
+
+
+class PcMT:
+    """PC 客户端窗口的触摸输入（PostMessageW 鼠标消息，必须管理员权限）。
+    坐标归一化 0..1（按窗口客户区 px 换算）。"""
+    STICK_ANCHOR = (0.26, 0.73)     # 摇杆锚点
+    STICK_RUN_N = 0.33              # 跑：归一化高度（540*0.33≈178px）
+    STICK_WALK_N = 0.083            # 走：45px/540
+    FIRE_BTN = (0.894, 0.811)       # 开火键（白色子弹图标）
+    AMMO_BOX = (0.923, 0.935)       # 右下弹药箱按钮
+    WM_MOUSEMOVE = 0x0200
+    WM_LBUTTONDOWN = 0x0201
+    WM_LBUTTONUP = 0x0202
+
+    def __init__(self, hwnd, title=""):
+        self.hwnd = hwnd; self.title = title
+        self.is_down = False; self.last = (0.5, 0.5)
+
+    def client_size(self):
+        r = _wt.RECT()
+        ok = _u32.GetClientRect(self.hwnd, ctypes.byref(r))
+        return (r.right, r.bottom) if ok and r.right > 0 else (960, 540)
+
+    def _lp(self, nx, ny):
+        cw, ch = self.client_size()
+        x = max(0, min(cw - 1, int(round(nx * cw))))
+        y = max(0, min(ch - 1, int(round(ny * ch))))
+        return (y << 16) | (x & 0xFFFF)
+
+    def _post(self, msg, wp, nx, ny):
+        ok = bool(_u32.PostMessageW(self.hwnd, msg, wp, self._lp(nx, ny)))
+        if not ok:
+            log("  [PC] PostMessage 失败 hwnd=0x%x msg=0x%x（需管理员权限运行）" % (self.hwnd, msg))
+        return ok
+
+    def move(self, nx, ny):
+        self.last = (nx, ny)
+        return self._post(self.WM_MOUSEMOVE, 0, nx, ny)
+
+    def down(self, nx=None, ny=None):
+        if nx is not None:
+            self.move(nx, ny)
+        self.is_down = True
+        return self._post(self.WM_LBUTTONDOWN, 0x0001, self.last[0], self.last[1])
+
+    def up(self):
+        self.is_down = False
+        return self._post(self.WM_LBUTTONUP, 0, self.last[0], self.last[1])
+
+    def tap(self, nx, ny, hold_ms=60):
+        self.move(nx, ny); time.sleep(0.02)
+        self.down(); time.sleep(hold_ms / 1000.0); self.up()
+        return True
+
+    def drag(self, x0, y0, x1, y1, dur=0.3, steps=12, hold=0.0):
+        self.move(x0, y0); time.sleep(0.01)
+        self.down(); time.sleep(0.02)
+        for i in range(1, steps + 1):
+            f = i / float(steps)
+            self.move(x0 + (x1 - x0) * f, y0 + (y1 - y0) * f)
+            time.sleep(max(0.0, dur / steps))
+        if hold > 0:
+            time.sleep(hold)
+        self.up()
+        return True
+
+    def stick(self, phi_deg, run=False):
+        """推摇杆：phi=0=屏幕正上=相机前方；run=True 拉满奔跑。"""
+        ax, ay = self.STICK_ANCHOR
+        n = self.STICK_RUN_N if run else self.STICK_WALK_N
+        rad = math.radians(phi_deg)
+        tx = ax + math.sin(rad) * n * (540.0 / 960.0)
+        ty = ay - math.cos(rad) * n
+        if not self.is_down:
+            self.move(ax, ay); time.sleep(0.02); self.down()
+        self.move(tx, ty)
+        return True
+
+    def stick_off(self):
+        if self.is_down:
+            return self.up()
+        return True
+
+    def fire_tap(self, hold_ms=60):
+        return self.tap(self.FIRE_BTN[0], self.FIRE_BTN[1], hold_ms)
+
+    def swipe(self, dx_px, dy_px=0.0, dur=0.12, steps=5):
+        """滑屏转视角：屏幕中部按下 → 拖 dx_px（客户区像素）→ 抬起。"""
+        cw, ch = self.client_size()
+        x0, y0 = 0.42, 0.45
+        x1 = max(0.02, min(0.98, x0 + dx_px / float(cw)))
+        y1 = max(0.05, min(0.95, y0 + dy_px / float(ch)))
+        return self.drag(x0, y0, x1, y1, dur=dur, steps=steps)
+
+
+def map_pc_alts(pid, base, regs, cam):
+    """大号定位相机后：逐个 PC 窗口推摇杆走一下，看内存里哪个玩家坐标变了，
+    把窗口和玩家对象 id 对上号。返回 {player_id: {"hwnd","title","mt"}}。"""
+    wins = list_pc_windows()
+    log(">>> PC: 枚举到 %d 个 lifeafter 窗口 %s" % (len(wins), [w["title"] for w in wins]))
+    if not wins:
+        return {}
+    if not is_admin():
+        log(">>> PC: [警告] 当前不是管理员，PostMessageW 可能被 UIPI 拦（WinError 5）")
+    sc = classify(pid, base, regs, cam)
+    pos0 = {p["id"]: p["pos"] for p in sc["players"] if p.get("pos")}
+    mapping = {}
+    for w in wins:
+        pm = PcMT(w["hwnd"], w["title"])
+        log(">>> PC 窗口 %s (hwnd=0x%x) → 推摇杆走一下 …" % (w["title"], w["hwnd"]))
+        pm.stick(0.0, run=False); time.sleep(0.8); pm.stick_off(); time.sleep(1.0)
+        sc2 = classify(pid, base, regs, cam)
+        moved = []
+        for p in sc2["players"]:
+            old = pos0.get(p["id"])
+            if old is not None and p.get("pos") is not None:
+                d = maa.dist2d(old, p["pos"])
+                if d > 1.0:   # 米：走 0.8s 会走 3~6m
+                    moved.append((p, d))
+        for p, d in moved:
+            pos0[p["id"]] = p["pos"]
+        if len(moved) == 1:
+            p, d = moved[0]
+            mapping[p["id"]] = {"hwnd": w["hwnd"], "title": w["title"], "mt": pm}
+            log("    → 玩家 0x%04x 移动 %.1fm → 该窗口 = 0x%04x" % (p["id"], d, p["id"]))
+        elif not moved:
+            log("    没有玩家移动 → 窗口 %s 映射失败" % w["title"])
+        else:
+            log("    多个玩家动了 %s → 无法分辨" % ["0x%04x" % p["id"] for p, d in moved])
+    log(">>> PC 窗口映射结果: %s" % {("0x%04x" % k): v["title"] for k, v in mapping.items()})
+    return mapping
+
+
+PC_ALT_ENGAGE_M = 25.0
+PC_ALT_KITE_M = 6.5
+PC_ALT_YAW_GAIN = 0.2396   # °/px（960 客户区，实测 96px→23.0°）
+PC_ALT_TOL_DEG = 2.5
+PC_ALT_FIRE_GAP = 0.5
+
+
+def pc_player_yaw(pid, player):
+    """角色朝向：节点旋转矩阵第 3 行 → yaw（与相机 yaw 同公式，随转镜头变化）。"""
+    nb = maa.kread(pid, player["node"] + 0x10, 0x50)
+    if len(nb) != 0x50:
+        return None
+    r2 = struct.unpack_from("<3f", nb, 0x18 + 24)
+    return math.degrees(math.atan2(r2[0], r2[2]))
+
+
+def pc_alt_team(pid, cam, stop):
+    """PC 小号协同战斗线程：共享内存扫描（玩家+怪），按每个小号自己的 yaw 算视角误差 →
+    滑屏转视角（PostMessage）→ 对齐后 0.5s 点一次开火键；怪贴脸（<6.5m）先摇杆后撤。
+    注意：单鼠标只有一套按下状态，后撤时不瞄准不开火（时间片轮换）。"""
+    last_scan = 0.0; players = {}; monsters = []; last_fire = {}
+    while not stop.is_set() and G_PC_WINS:
+        try:
+            now = time.time()
+            if now - last_scan > 1.2:
+                last_scan = now
+                sc = classify(pid, G_BASE, G_REGS, cam)
+                players = {p["id"]: p for p in sc["players"]}
+                monsters = list(sc["monsters"])
+            for pidx, win in list(G_PC_WINS.items()):
+                p = players.get(pidx); pm = win["mt"]
+                if p is None:
+                    continue
+                ppos = maa.read_node_pos(pid, p)
+                if ppos is None:
+                    continue
+                yaw = pc_player_yaw(pid, p)
+                if yaw is None:
+                    continue
+                if not monsters:
+                    pm.stick_off(); continue
+                tgt = min(monsters, key=lambda m: maa.dist2d(m["pos"], ppos))
+                tdist = maa.dist2d(tgt["pos"], ppos)
+                if tdist > PC_ALT_ENGAGE_M:
+                    pm.stick_off(); continue
+                tp = maa.aim_point(pid, tgt) or tgt["pos"]
+                if tdist < PC_ALT_KITE_M:
+                    away = math.degrees(math.atan2(ppos[0] - tp[0], ppos[2] - tp[2]))
+                    phi = maa.norm(away - yaw)
+                    pm.stick(phi, run=(tdist < 3.0))
+                    continue
+                if pm.is_down:
+                    pm.stick_off()
+                bearing = math.degrees(math.atan2(tp[0] - ppos[0], tp[2] - ppos[2]))
+                err = maa.norm(bearing - yaw)
+                if abs(err) > PC_ALT_TOL_DEG:
+                    dx_px = max(-260.0, min(260.0, err / PC_ALT_YAW_GAIN))
+                    pm.swipe(dx_px, 0.0)
+                elif now - last_fire.get(pidx, 0.0) > PC_ALT_FIRE_GAP:
+                    pm.fire_tap(60)
+                    last_fire[pidx] = now
+            time.sleep(0.1)
+        except Exception:
+            import traceback
+            log("[错误] pc_alt_team: " + traceback.format_exc())
+            time.sleep(0.5)
+    for win in G_PC_WINS.values():
+        try:
+            win["mt"].stick_off()
+        except Exception:
+            pass
+
+
 def mt_tap(mt, sx, sy, ms=80):
     with mt.lock:
         if not mt._ensure():
@@ -250,7 +509,24 @@ def build_nav():
     return nav
 
 
-def walk_to(pid, cam, mt, player, tx_units, tz_units, nav, arrive_m=1.2, timeout=90.0):
+G_HP_EVENT = threading.Event()
+
+
+def hp_dialog_watch(stop_ev):
+    """后台盯左上角血条：消失（占比<0.5%）→ 置 G_HP_EVENT（寻路时视为已进 NPC 对话）。
+    放到独立线程里截图/识别，避免阻塞 walk_to 的走位循环。"""
+    while not stop_ev.is_set():
+        try:
+            png = shot()
+            if png and hp_green(png) < 0.5:
+                G_HP_EVENT.set()
+                return
+        except Exception:
+            pass
+        stop_ev.wait(0.8)
+
+
+def walk_to(pid, cam, mt, player, tx_units, tz_units, nav, arrive_m=1.2, timeout=90.0, hp_break=False):
     """寻路走到 (tx_units, tz_units)（0.1m 单位）。自动寻路 + 纯追踪 + 纯追踪末尾直接对准目标。"""
     target = (tx_units, 0.0, tz_units)
     ppos = maa.read_node_pos(pid, player)
@@ -270,6 +546,7 @@ def walk_to(pid, cam, mt, player, tx_units, tz_units, nav, arrive_m=1.2, timeout
     yaw_per_px = maa.YAW_PER_PX
     last_p = None; stuck_t = time.time(); last_log = 0.0
     stuck_n = 0
+    last_hp = 0.0
     t0 = time.time()
     ok = False
     while time.time() - t0 < timeout:
@@ -278,7 +555,13 @@ def walk_to(pid, cam, mt, player, tx_units, tz_units, nav, arrive_m=1.2, timeout
             log("  [走路] 监控标志：备弹不足 → 中断寻路去换弹")
             reload_now(pid, G_BASE, G_REGS, cam, mt, player)
             log("  [走路] 换弹结束，重新寻路")
-            return walk_to(pid, cam, mt, player, tx_units, tz_units, nav, arrive_m=arrive_m, timeout=timeout)
+            return walk_to(pid, cam, mt, player, tx_units, tz_units, nav, arrive_m=arrive_m, timeout=timeout,
+                           hp_break=hp_break)
+        if hp_break and G_HP_EVENT.is_set():
+            G_HP_EVENT.clear()
+            mt.stick_off()
+            log("  [走路] 左上角血条消失 → 视为进入 NPC 对话")
+            return True
         ppos = maa.read_node_pos(pid, player)
         if ppos is None:
             time.sleep(0.05); continue
@@ -683,7 +966,12 @@ def do_talk(pid, cam, mt, kbd, npc, player, nav):
     d0 = math.hypot(tx - ppos[0], tz - ppos[2]) / 10.0
     log("NPC %s 胸骨距玩家 %.1f m（目标 ≤2m + 对准）" % (npc["name"], d0))
     if d0 > 2.0:
-        if not walk_to(pid, cam, mt, player, tx, tz, nav, arrive_m=1.6, timeout=120.0):
+        G_HP_EVENT.clear()
+        hp_stop = threading.Event()
+        threading.Thread(target=hp_dialog_watch, args=(hp_stop,), daemon=True).start()
+        okw = walk_to(pid, cam, mt, player, tx, tz, nav, arrive_m=1.6, timeout=120.0, hp_break=True)
+        hp_stop.set()
+        if not okw:
             log("走不到 NPC 胸骨旁"); return False
     # 对准胸骨，等对话按钮出现（或靠近自动进入对话）
     in_dialog = False
@@ -1020,7 +1308,7 @@ def stage3_kill15(pid, base, regs, cam, mt, nav):
 
 
 def main():
-    global DISPLAY_ID, G_BASE, G_REGS, G_NAV
+    global DISPLAY_ID, G_BASE, G_REGS, G_NAV, G_PC_WINS
     args = sys.argv[1:]
     scan_only = "--scan" in args
     stage = None
@@ -1094,6 +1382,18 @@ def main():
     nav = build_nav()
     G_NAV = nav
 
+    # PC 小号窗口 ↔ 内存玩家对象 映射（逐个窗口推摇杆走一下，看谁坐标变了）
+    PC_STOP = None
+    try:
+        G_PC_WINS = map_pc_alts(pid, base, regs, cam)
+    except Exception:
+        import traceback
+        log("[错误] PC 窗口映射异常:\n" + traceback.format_exc())
+    if G_PC_WINS:
+        PC_STOP = threading.Event()
+        threading.Thread(target=pc_alt_team, args=(pid, cam, PC_STOP), daemon=True).start()
+        log(">>> PC 小号战斗线程已启动（%d 个窗口）" % len(G_PC_WINS))
+
     for st in todo:
         try:
             if st == 1:
@@ -1119,6 +1419,8 @@ def main():
             log("[错误] stage %d 异常:\n%s" % (st, traceback.format_exc()))
             break
 
+    if PC_STOP is not None:
+        PC_STOP.set(); time.sleep(0.5)
     kbd.close()
     mt.stick_off(); mt.fire_up()
     log("DONE")
