@@ -75,6 +75,13 @@ PITCH_MIN, PITCH_MAX = -60.0, 45.0
 ANCHOR = (1400, 600)   # 视角拖拽点 (1920x1080)
 STICK_XY = (500, 790)  # 左下虚拟摇杆锚点 (1920x1080)
 FIRE_XY = (1720, 862)  # 开火键 (1920x1080)
+FIRE_YAW_PER_PX = 0.185    # 长按开火键时拖动触点2的 yaw 增益（实测 °/px）
+FIRE_PITCH_PER_PX = 0.120  # 长按开火键时拖动触点2的 pitch 增益（实测 °/px，向下拖 pitch 减小；主武器3次实测 0.094~0.122 取 0.12）
+SNIPER_YAW_PER_PX = 0.066    # 狙击枪长按开镜时拖动触点2的 yaw 增益（实测 °/px）
+SNIPER_PITCH_PER_PX = 0.046  # 狙击枪开镜时 pitch 增益（实测 °/px）
+SNIPER_FIRE_TOL = 1.5        # 狙击松开开火的对准容差（度）
+SNIPER_CYCLE_WAIT = 2.0      # 狙击松开开火后等上膛/冷却（秒；实测1s后长按仍不进入开镜，2s可以）
+SNIPER_SCOPE_WAIT = 0.35     # 长按开火键后等开镜动画稳定的时间（秒）
 CHEST_IDX = 16         # 胸口骨骼索引
 BOSS_AIM_IDX = 18      # Boss 默认瞄准骨（未匹配的 BOSS 用）
 # 各 Boss 瞄准骨（2026-12-17 实测）：Boss1 m_11010→18；Boss2 m_11004 老鼠状：4/5 是两只脚，头在脚之间
@@ -94,7 +101,7 @@ CAM_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mrzh_
 BREAD_JSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mrzh_breadcrumbs.json")
 DENSE_JSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mrzh_breadcrumbs_dense.json")
 ARRIVE_TOL_M = 1.8      # 到达路点判定半径（米）——1.0 时疾跑容易绕过路点不切点，原地绕圈
-NEAR_ENGAGE_M = 7.0     # 周围 7m 内有怪就边退边打（拉起阈值）
+NEAR_ENGAGE_M = 7.0     # （已不用）原 7m 拉扯阈值，拉扯/风筝逻辑已删除
 FIRE_RANGE_M = 20.0     # 到开火点后，清这个范围内的怪
 GAP_M = 5.0             # 相邻路线点距离超过此值视为跳跃/传送断点，不自动跨越
 RELOCK_M = 20.0         # 玩家离当前路线点超过此值 → 重新定位到最近点
@@ -751,6 +758,7 @@ class MT:
         self.s = None
         self.lock = threading.Lock()
         self.fire_is_down = False
+        self.fire_pos = (float(FIRE_XY[0]), float(FIRE_XY[1]))
         self.stick_down = False
         self.stick_phi = None
         self.stick_radius = None
@@ -844,6 +852,7 @@ class MT:
                 r = raw_xy(FIRE_XY[0], FIRE_XY[1])
                 self.s.sendall(("d 2 %d %d 50\nc\n" % r).encode())
                 self.fire_is_down = True
+                self.fire_pos = (float(FIRE_XY[0]), float(FIRE_XY[1]))
                 return True
             except Exception:
                 self._drop()
@@ -860,6 +869,28 @@ class MT:
                 pass
             self.fire_is_down = False
             return True
+
+    def fire_drag_to(self, sx, sy, steps=3, ms=20):
+        """按住开火键时把触点2从 fire_pos 移到屏幕 (sx,sy)（1920x1080 px）——开火中微拖修正视角。"""
+        with self.lock:
+            if not self.fire_is_down:
+                return False
+            if not self._ensure():
+                return False
+            try:
+                x0, y0 = self.fire_pos
+                for i in range(1, steps + 1):
+                    f = i / float(steps)
+                    x = x0 + (sx - x0) * f
+                    y = y0 + (sy - y0) * f
+                    r = raw_xy(x, y)
+                    self.s.sendall(("m 2 %d %d 50\nc\n" % r).encode())
+                    time.sleep(ms / 1000.0 / steps)
+                self.fire_pos = (float(sx), float(sy))
+                return True
+            except Exception:
+                self._drop()
+                return False
 
     def fire_tap(self, ms=FIRE_TAP_MS):
         """点击一次开火键：按下 ms 毫秒后松开。"""
@@ -897,11 +928,41 @@ class LockErr:
             return self.ey, self.ep, self.ts
 
 
+def aim_correct(mt, ey, ep, deadband=0.25, min_px=0.5, fire_yaw_gain=None, fire_pitch_gain=None):
+    """按 yaw/pitch 误差(度)修正准心：
+    - 开火键按住中：拖动触点2（开火键本身）微调视角（默认 0.185°/px yaw、0.135°/px pitch；
+      狙击开镜时传 fire_yaw_gain=SNIPER_YAW_PER_PX / fire_pitch_gain=SNIPER_PITCH_PER_PX），
+      自动选 ±360° 等价角让拖动落在屏幕内；不再用触点1滑屏（模拟器不能同时按住+划屏）。
+    - 没按开火：正常触点1滑屏（YAW_PER_PX / PITCH_PER_PX）。
+    返回 True=发送了修正动作。"""
+    if abs(ey) <= deadband and abs(ep) <= deadband:
+        return False
+    if mt.fire_is_down:
+        gy = fire_yaw_gain or FIRE_YAW_PER_PX
+        gp = fire_pitch_gain or FIRE_PITCH_PER_PX
+        fx, fy = mt.fire_pos
+        best = None
+        for a in (ey, ey - 360.0, ey + 360.0):
+            nx = fx + a / gy
+            if 4.0 <= nx <= 1916.0 and (best is None or abs(a) < abs(best[0])):
+                best = (a, nx)
+        if best is None:
+            nx = max(4.0, min(1916.0, fx + ey / gy))
+        else:
+            nx = best[1]
+        ny = max(4.0, min(1076.0, fy - ep / gp))
+        if abs(nx - fx) < 0.7 and abs(ny - fy) < 0.7:
+            return False
+        return mt.fire_drag_to(nx, ny)
+    dx = max(-220.0, min(220.0, ey / YAW_PER_PX))
+    dy = max(-220.0, min(220.0, -ep / PITCH_PER_PX))
+    if abs(dx) < min_px and abs(dy) < min_px:
+        return False
+    return mt.swipe(dx, dy)
+
+
 def aim_worker(pid, cam, ch, mt, st, stop):
-    """持续锁定：误差 ≤ FIRE_TOL 后开始 5s 连点（每 0.5s 点一次开火键），期间持续修正准心。"""
-    burst_until = 0.0
-    next_tap = 0.0
-    taps = 0
+    """持续锁定 + 长按开火键：有目标就按住开火键不松（直到线程停止/目标没了），期间持续滑屏修准心。"""
     last_ok = time.time()
     warned = False
     swipe_fail_t = 0.0
@@ -937,30 +998,57 @@ def aim_worker(pid, cam, ch, mt, st, stop):
         ey = norm(ty - c["yaw"])
         ep = tpitch - c["pitch"]
         st.set(ey, ep)
-        now = time.time()
-        if burst_until and now >= burst_until:
-            print("   [开火] 连点窗口结束（共 %d 次点击）" % taps)
-            burst_until = 0.0
-            taps = 0
-        if not burst_until and abs(ey) <= FIRE_TOL and abs(ep) <= FIRE_TOL:
-            burst_until = now + FIRE_HOLD_S
-            next_tap = now
-            taps = 0
-            print("   [锁定] 开始 %.1fs 连点（每 %.1fs 点一次开火键）" % (FIRE_HOLD_S, FIRE_TAP_GAP))
-        if burst_until and now >= next_tap:
-            ok = mt.fire_tap()
-            taps += 1
-            print("   [开火] 第 %d 次点击%s 误差=(%.2f°, %.2f°)" % (
-                taps, "" if ok else "（失败）", ey, ep))
-            next_tap = time.time() + FIRE_TAP_GAP
-        if abs(ey) > 0.4 or abs(ep) > 0.4:
-            dx = max(-220, min(220, ey / YAW_PER_PX))
-            dy = max(-220, min(220, -ep / PITCH_PER_PX))
-            if abs(dx) >= 0.7 or abs(dy) >= 0.7:
-                if not mt.swipe(dx, dy):
-                    if time.time() - swipe_fail_t > 3.0:
-                        swipe_fail_t = time.time()
-                        print("   [输入] swipe 失败（minitouch 断连？正在重连）")
+        # 长按开火：有目标就按住开火键不松（目标死/线程停止才由下面 fire_up）
+        if not mt.fire_is_down:
+            if mt.fire_down():
+                print("   [开火] 按住开火键（长按，目标 %.1fm）" % (L / 10.0))
+        aim_correct(mt, ey, ep, deadband=0.4, min_px=0.7)
+        time.sleep(0.02)
+    mt.fire_up()
+
+
+def aim_worker_sniper(pid, cam, ch, mt, st, stop):
+    """狙击枪专用：长按开火键=开镜并锁定（开镜期间拖动触点2修正，灵敏度 0.066/0.046 °/px），
+    对准（≤SNIPER_FIRE_TOL）后松开开火键=射击；松开后等 SNIPER_CYCLE_WAIT 再按下一次，直到 stop。"""
+    last_shot = 0.0
+    tp_none_since = None
+    while not stop.is_set():
+        c = cam_read(pid, cam)
+        if not c:
+            time.sleep(0.02); continue
+        tp = aim_point(pid, ch)
+        if tp is None:
+            if tp_none_since is None:
+                tp_none_since = time.time()
+            elif time.time() - tp_none_since > 2.0 and int(time.time()) % 5 == 0:
+                print("   [狙击] 目标骨骼取不到（aim_point=None 已 %.1fs）" % (time.time() - tp_none_since))
+            time.sleep(0.02); continue
+        tp_none_since = None
+        dv = [tp[i] - c["pos"][i] for i in range(3)]
+        L = math.sqrt(sum(v * v for v in dv))
+        if L < 1:
+            time.sleep(0.02); continue
+        ty = math.degrees(math.atan2(dv[0], dv[2]))
+        tpitch = max(PITCH_MIN, min(PITCH_MAX, math.degrees(math.asin(dv[1] / L))))
+        ey = norm(ty - c["yaw"]); ep = tpitch - c["pitch"]
+        st.set(ey, ep)
+        if not mt.fire_is_down:
+            if time.time() - last_shot < SNIPER_CYCLE_WAIT:
+                time.sleep(0.03); continue
+            # 开镜前先用普通滑屏（0.186/0.134）把大误差转过来（开镜后拖动行程有限：右边只有~13°）
+            if abs(ey) > 8.0 or abs(ep) > 8.0:
+                aim_correct(mt, ey, ep, deadband=1.0, min_px=0.7)
+                time.sleep(0.05); continue
+            if mt.fire_down():
+                print("   [狙击] 按住开火键开镜（目标 %.1fm，误差 %.2f°, %.2f°）" % (L / 10.0, ey, ep))
+                time.sleep(SNIPER_SCOPE_WAIT)
+            continue
+        if abs(ey) <= SNIPER_FIRE_TOL and abs(ep) <= SNIPER_FIRE_TOL:
+            mt.fire_up(); last_shot = time.time()
+            print("   [狙击] 松开开火 误差=(%.2f°, %.2f°)" % (ey, ep))
+            continue
+        aim_correct(mt, ey, ep, deadband=0.25, min_px=0.5,
+                    fire_yaw_gain=SNIPER_YAW_PER_PX, fire_pitch_gain=SNIPER_PITCH_PER_PX)
         time.sleep(0.02)
     mt.fire_up()
 
@@ -1345,28 +1433,6 @@ def nav_lookahead(route, ri, ppos, look_m=2.2):
         i += 1
 
 
-def kite_point(nav, ppos, tp, max_ply=4.0):
-    """5m 内拉扯：在标注的可走关键点里找一个“离怪更远”的退点。返回 (x,y,z) 或 None。"""
-    nodes = nav["nodes"]; grid = nav["grid"]
-    ix = int(math.floor(ppos[0] / NAV_CELL)); iz = int(math.floor(ppos[2] / NAV_CELL))
-    dcur = math.hypot(ppos[0] - tp[0], ppos[2] - tp[2]) / 10.0
-    best = None; bs = -1e9
-    for dx in range(-5, 6):
-        for dz in range(-5, 6):
-            for i in grid.get((ix + dx, iz + dz), ()):
-                nd = nodes[i]
-                dp = math.hypot(nd["x"] - ppos[0], nd["z"] - ppos[2]) / 10.0
-                if dp < 0.5 or dp > max_ply:
-                    continue
-                dm = math.hypot(nd["x"] - tp[0], nd["z"] - tp[2]) / 10.0
-                if dm <= dcur + 0.3:
-                    continue
-                s = dm - 0.35 * dp
-                if s > bs:
-                    bs = s; best = nd
-    return (best["x"], best["y"], best["z"]) if best else None
-
-
 def refresh_monsters(pid, monsters):
     out = []
     for m in monsters:
@@ -1379,49 +1445,13 @@ def refresh_monsters(pid, monsters):
     return out
 
 
-def kite_worker(pid, cam, ch, mt, player, nav, stop):
-    """目标在 NEAR_ENGAGE_M(7m) 内：镜头仍由 aim_worker 锁怪，摇杆朝“可走标注点”里离怪更远的点后退；
-    拉开超过 NEAR_ENGAGE_M+1.5 才停止。独立线程、0.04s 一轮，开火期间也一直在跑。"""
-    was = False
-    while not stop.is_set():
-        try:
-            ppos = read_node_pos(pid, player)
-            tp = read_node_pos(pid, ch)
-            if ppos is not None and tp is not None:
-                dd = dist2d(tp, ppos)
-                if dd < NEAR_ENGAGE_M:
-                    if not was:
-                        print("   [拉扯] 目标 %.1fm < %.0fm：镜头锁定怪物，朝可走标注点后退" % (dd, NEAR_ENGAGE_M))
-                    was = True
-                    rp = kite_point(nav, ppos, tp) if nav is not None else None
-                    if rp is not None:
-                        bearing_away = math.degrees(math.atan2(rp[0] - ppos[0], rp[2] - ppos[2]))
-                    else:
-                        bearing_away = math.degrees(math.atan2(ppos[0] - tp[0], ppos[2] - tp[2]))
-                    c = cam_read(pid, cam)
-                    if c:
-                        phi = norm(bearing_away - c["yaw"])
-                        mt.stick(phi, None)
-                elif was and dd > NEAR_ENGAGE_M + 1.5:
-                    mt.stick_off(); was = False
-                    print("   [拉扯] 已拉开 >%.1fm，停止后退" % (NEAR_ENGAGE_M + 1.5))
-        except Exception:
-            pass
-        time.sleep(0.04)
-    mt.stick_off()
-
-
-def fight_target(pid, cam, ch, mt, timeout=60, player=None, kite=True, nav=None):
-    """锁定开火直到目标死亡/超时；7m 内由独立的 kite_worker 线程边退边打（开火时也在跑）。"""
+def fight_target(pid, cam, ch, mt, timeout=60, player=None, kite=False, nav=None):
+    """锁定开火直到目标死亡/超时（站桩长按开火，不拉扯/不后退）。kite/player/nav 参数保留兼容但不再用。"""
     ch.pop("arr", None)
     stop = threading.Event()
     stt = LockErr()
     ta = threading.Thread(target=aim_worker, args=(pid, cam, ch, mt, stt, stop), daemon=True)
     ta.start()
-    tk = None
-    if kite and player is not None:
-        tk = threading.Thread(target=kite_worker, args=(pid, cam, ch, mt, player, nav, stop), daemon=True)
-        tk.start()
     t0 = time.time(); dead = False
     while time.time() - t0 < timeout:
         if not alive(ch, pid):
@@ -1429,8 +1459,6 @@ def fight_target(pid, cam, ch, mt, timeout=60, player=None, kite=True, nav=None)
         time.sleep(0.05)
     stop.set()
     ta.join(timeout=2.0)
-    if tk is not None:
-        tk.join(timeout=2.0)
     mt.stick_off()
     mt.fire_up()
     return dead
