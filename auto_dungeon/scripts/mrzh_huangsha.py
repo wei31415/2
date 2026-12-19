@@ -14,7 +14,7 @@
   3  去指定点等 15 怪刷新并清掉
   ...  （其余阶段后续按文档逐层实现）
 """
-import os, sys, time, math, json, subprocess, importlib.util, re, threading
+import os, sys, time, math, json, subprocess, importlib.util, re, threading, struct
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("mrzh_auto_aim", os.path.join(HERE, "mrzh_auto_aim.py"))
@@ -48,6 +48,34 @@ def log(*a):
 
 # ---------------- 显示/截图/OCR ----------------
 def get_display_id():
+    """取游戏所在显示的 SurfaceFlinger display-id。
+    重启后 mumuscreen 名字/编号会变：先用 dumpsys activity activities 找游戏任务所在的
+    "Display #N"，再到 dumpsys display 里找 mDisplayId=N 的 DisplayInfo 的 uniqueId "local:<id>"。"""
+    n = None
+    try:
+        out = subprocess.run([maa.ADB, "-s", maa.DEV, "shell", "dumpsys activity activities"],
+                             capture_output=True, timeout=30).stdout.decode("latin1", "ignore")
+        cur = None
+        for ln in out.splitlines():
+            ls = ln.strip()
+            if ls.startswith("Display #"):
+                cur = ls.split("#")[1].split()[0]
+            elif cur is not None and "com.netease.mrzh" in ls and ("ResumedActivity" in ls or "Task{" in ls):
+                n = cur
+                break
+    except Exception:
+        pass
+    if n is not None:
+        try:
+            out = subprocess.run([maa.ADB, "-s", maa.DEV, "shell", "dumpsys display"],
+                                 capture_output=True, timeout=30).stdout.decode("latin1", "ignore")
+            for ln in out.splitlines():
+                if ("displayId %s," % n) in ln and "uniqueId" in ln:
+                    m = re.search(r'uniqueId "local:(\d+)"', ln)
+                    if m:
+                        return m.group(1)
+        except Exception:
+            pass
     out = subprocess.run([maa.ADB, "-s", maa.DEV, "shell", "dumpsys SurfaceFlinger --display-id"],
                          capture_output=True, timeout=30).stdout.decode("latin1", "ignore")
     cands = []
@@ -115,6 +143,60 @@ def hp_green(png):
         return float(r.stdout.decode().strip())
     except Exception:
         return -1.0
+
+
+def shot_raw():
+    """原始 screencap（无 -p，约 1~1.4s，PNG 要 2.4s）：返回 (w, h, rgba_bytes) 或 None。"""
+    try:
+        p = subprocess.run([maa.ADB, "-s", maa.DEV, "exec-out", "screencap", "-d", DISPLAY_ID],
+                           capture_output=True, timeout=60)
+        b = p.stdout
+        if len(b) < 16:
+            return None
+        w, h, fmt, cs = struct.unpack_from("<4I", b, 0)
+        if fmt != 1 or w < 100 or h < 100 or len(b) < 16 + w * h * 4:
+            return None
+        return (w, h, b[16:16 + w * h * 4])
+    except Exception:
+        return None
+
+
+def hp_green_raw(raw):
+    """从 raw RGBA 直接算左上角 HP 绿条占比（无子进程）。"""
+    w, h, px = raw
+    x0, x1 = int(8 * w / 1920), int(215 * w / 1920)
+    y0, y1 = int(8 * h / 1080), int(42 * h / 1080)
+    n = t = 0
+    for y in range(y0, y1):
+        base = (y * w + x0) * 4
+        for _ in range(x1 - x0):
+            r = px[base]; g = px[base + 1]; b = px[base + 2]
+            t += 1
+            if g > 90 and g > r + 30 and g > b - 10 and r < 130:
+                n += 1
+            base += 4
+    return n / max(1, t) * 100.0
+
+
+def hp_dialog_watch(stop_ev):
+    """后台盯左上角血条：消失(<0.5%) → 置 G_IN_DIALOG（视为进入对话）；出现 → 清除（对话结束）。"""
+    while not stop_ev.is_set():
+        try:
+            raw = shot_raw()
+            v = hp_green_raw(raw) if raw is not None else None
+            if v is None:
+                png = shot()
+                v = hp_green(png) if png else None
+            if v is not None:
+                if v < 0.5 and not G_IN_DIALOG.is_set():
+                    G_IN_DIALOG.set()
+                    log("  [血条] 消失 → 视为进入对话")
+                elif v >= 0.5 and G_IN_DIALOG.is_set():
+                    G_IN_DIALOG.clear()
+                    log("  [血条] 出现 → 对话结束")
+        except Exception:
+            pass
+        stop_ev.wait(0.5)
 
 
 # ---------------- 键盘（F 推进对话，走 Windows keybd_event） ----------------
@@ -250,7 +332,7 @@ def build_nav():
     return nav
 
 
-def walk_to(pid, cam, mt, player, tx_units, tz_units, nav, arrive_m=1.2, timeout=90.0):
+def walk_to(pid, cam, mt, player, tx_units, tz_units, nav, arrive_m=1.2, timeout=90.0, hp_break=False):
     """寻路走到 (tx_units, tz_units)（0.1m 单位）。自动寻路 + 纯追踪 + 纯追踪末尾直接对准目标。"""
     target = (tx_units, 0.0, tz_units)
     ppos = maa.read_node_pos(pid, player)
@@ -278,11 +360,16 @@ def walk_to(pid, cam, mt, player, tx_units, tz_units, nav, arrive_m=1.2, timeout
             log("  [走路] 监控标志：备弹不足 → 中断寻路去换弹")
             reload_now(pid, G_BASE, G_REGS, cam, mt, player)
             log("  [走路] 换弹结束，重新寻路")
-            return walk_to(pid, cam, mt, player, tx_units, tz_units, nav, arrive_m=arrive_m, timeout=timeout)
+            return walk_to(pid, cam, mt, player, tx_units, tz_units, nav, arrive_m=arrive_m, timeout=timeout,
+                           hp_break=hp_break)
+        if hp_break and G_IN_DIALOG.is_set():
+            mt.stick_off()
+            log("  [走路] 血条消失 → 视为进入 NPC 对话")
+            return True
         ppos = maa.read_node_pos(pid, player)
         if ppos is None:
             time.sleep(0.05); continue
-        while ri < len(route) and maa.dist2d(route[ri], ppos) <= maa.ARRIVE_TOL_M:
+        while ri < len(route) and maa.dist2d(route[ri], ppos) <= 2.6:
             ri += 1
         if ri >= len(route):
             # 路线末端，直接朝目标点走
@@ -631,6 +718,7 @@ G_REGS = None
 G_NAV = None
 RELOAD_FLAG = threading.Event()
 RELOADING = threading.Event()
+G_IN_DIALOG = threading.Event()
 
 
 def ammo_watch(pid, cam):
@@ -670,8 +758,10 @@ def reload_now(pid, base, regs, cam, mt, main):
 
 
 def do_talk(pid, cam, mt, kbd, npc, player, nav):
-    """走到 NPC 胸骨 2m 内并对准，直到出现对话按钮/进入对话 → F 推进（16 次未结束转 OCR 选项）。
-    结束判据：OCR 看不到对话字幕/选项。"""
+    """NPC 对话：
+    - 寻路到 NPC 周围 ~3m 停下（路点容差 2.6m）
+    - 锁胸骨直到出现对话按钮（或血条消失自动进对话）
+    - 对话：F 推进；左上角血条消失=进入对话，血条重现=对话结束；16 次未结束转 OCR 选项"""
     chest = maa.world_point(pid, npc, maa.CHEST_IDX)
     if chest is None:
         chest = tuple(npc["pos"])
@@ -681,67 +771,75 @@ def do_talk(pid, cam, mt, kbd, npc, player, nav):
     tx, tz = chest[0], chest[2]
     ppos = maa.read_node_pos(pid, player)
     d0 = math.hypot(tx - ppos[0], tz - ppos[2]) / 10.0
-    log("NPC %s 胸骨距玩家 %.1f m（目标 ≤2m + 对准）" % (npc["name"], d0))
-    if d0 > 2.0:
-        if not walk_to(pid, cam, mt, player, tx, tz, nav, arrive_m=1.6, timeout=120.0):
-            log("走不到 NPC 胸骨旁"); return False
-    # 对准胸骨，等对话按钮出现（或靠近自动进入对话）
-    in_dialog = False
-    for attempt in range(10):
-        face_to(pid, cam, mt, tx, tz, player)
-        time.sleep(0.5)
-        png = shot()
-        if not png:
-            continue
-        if dialog_visible(png):
-            in_dialog = True
-            break
-        prompt = find_prompt(png)
-        if prompt:
-            log("  看到对话按钮 '%s' @(%.0f,%.0f) → 点击" % (prompt["text"], prompt["x"], prompt["y"]))
-            mt_tap(mt, prompt["x"], prompt["y"])
-            time.sleep(1.2)
+    log("NPC %s 胸骨距玩家 %.1f m（目标 ≤3m + 对准）" % (npc["name"], d0))
+    G_IN_DIALOG.clear()
+    hp_stop = threading.Event()
+    threading.Thread(target=hp_dialog_watch, args=(hp_stop,), daemon=True).start()
+    try:
+        if d0 > 3.0:
+            if not walk_to(pid, cam, mt, player, tx, tz, nav, arrive_m=3.0, timeout=120.0, hp_break=True):
+                log("走不到 NPC 胸骨旁"); return False
+        in_dialog = G_IN_DIALOG.is_set()
+        for attempt in range(20):
+            if G_IN_DIALOG.is_set():
+                in_dialog = True; break
+            face_to(pid, cam, mt, tx, tz, player)
+            time.sleep(0.5)
             png = shot()
-            if png and dialog_visible(png):
-                in_dialog = True
+            if png:
+                if dialog_visible(png):
+                    in_dialog = True; break
+                prompt = find_prompt(png)
+                if prompt:
+                    log("  看到对话按钮 '%s' @(%.0f,%.0f) → 点击" % (prompt["text"], prompt["x"], prompt["y"]))
+                    mt_tap(mt, prompt["x"], prompt["y"])
+                    time.sleep(1.0)
+                    continue
+            pp = maa.read_node_pos(pid, player)
+            if pp is not None and math.hypot(tx - pp[0], tz - pp[2]) / 10.0 > 3.0:
+                c = maa.cam_read(pid, cam)
+                if c:
+                    bear = math.degrees(math.atan2(tx - pp[0], tz - pp[2]))
+                    phi = maa.norm(bear - c["yaw"])
+                    mt.stick(phi, 90); time.sleep(0.25); mt.stick_off()
+            log("  对话按钮还没出现，微调 (%d/20)" % (attempt + 1))
+            mt.swipe(40 if attempt % 2 == 0 else -40, 0)
+            time.sleep(0.3)
+        if not in_dialog:
+            log("对准后也没出现对话按钮/对话界面"); return False
+        for _ in range(8):
+            if G_IN_DIALOG.is_set():
                 break
-        # 按钮还没出现：若距离还 >1.2m 就朝胸骨再走一小步
-        pp = maa.read_node_pos(pid, player)
-        if pp is not None and math.hypot(tx - pp[0], tz - pp[2]) / 10.0 > 1.2:
-            c = maa.cam_read(pid, cam)
-            if c:
-                bear = math.degrees(math.atan2(tx - pp[0], tz - pp[2]))
-                phi = maa.norm(bear - c["yaw"])
-                mt.stick(phi, 90); time.sleep(0.25); mt.stick_off()
-        log("  对话按钮还没出现，微调 (%d/10)" % (attempt + 1))
-        mt.swipe(40 if attempt % 2 == 0 else -40, 0)
-        time.sleep(0.3)
-    if not in_dialog:
-        log("对准后也没出现对话按钮/对话界面"); return False
-    log("已进入对话 → 按 F 推进（主路径），16 次未结束转 OCR 选项")
-    for i in range(80):
-        if i:
-            png = shot()
-            if not png:
-                time.sleep(0.5); continue
-        if not dialog_visible(png):
-            log("对话结束（按了 %d 次 F）" % i)
-            return True
-        if i < 16:
-            kbd.tap_f()
-            if i % 4 == 0:
-                log("  F ×%d" % (i + 1))
-        else:
-            opts = find_options(png)
-            if opts:
-                o = opts[0]
-                log("  F 16 次未结束 → OCR 选项 '%s' @(%.0f,%.0f) 点击" % (o["text"], o["x"], o["y"]))
-                mt_tap(mt, o["x"], o["y"])
-            else:
+            time.sleep(0.5)
+        log("已进入对话（血条消失=%s）→ 按 F 推进（16 次未结束转 OCR 选项）" % G_IN_DIALOG.is_set())
+        for i in range(80):
+            if i:
+                png = shot()
+                if not png:
+                    time.sleep(0.5); continue
+                if not dialog_visible(png):
+                    log("对话结束（OCR，按了 %d 次 F）" % i)
+                    return True
+                if not G_IN_DIALOG.is_set():
+                    log("对话结束（血条出现，按了 %d 次 F）" % i)
+                    return True
+            if i < 16:
                 kbd.tap_f()
-        time.sleep(1.0)
-    log("对话超时（80 轮还没结束）")
-    return False
+                if i % 4 == 0:
+                    log("  F ×%d" % (i + 1))
+            else:
+                opts = find_options(png)
+                if opts:
+                    o = opts[0]
+                    log("  F 16 次未结束 → OCR 选项 '%s' @(%.0f,%.0f) 点击" % (o["text"], o["x"], o["y"]))
+                    mt_tap(mt, o["x"], o["y"])
+                else:
+                    kbd.tap_f()
+            time.sleep(1.0)
+        log("对话超时（80 轮还没结束）")
+        return False
+    finally:
+        hp_stop.set()
 
 
 # ---------------- 主流程 ----------------
@@ -775,6 +873,7 @@ def fight_one(pid, cam, ch, mt, main, nav, timeout=60):
     tk.start()
     t0 = time.time()
     dead = False; need_reload = False; last_ammo = 0.0
+    last_wd = 0.0
     while time.time() - t0 < timeout:
         if not maa.alive(ch, pid):
             dead = True; break
@@ -782,6 +881,30 @@ def fight_one(pid, cam, ch, mt, main, nav, timeout=60):
             log("  [战斗] 监控标志：备弹不足 → 中断战斗去换弹")
             need_reload = True
             break
+        if time.time() - last_wd > 5.0:
+            last_wd = time.time()
+            try:
+                if time.time() - t0 > 6.0:
+                    _ey, _ep, _ts = stt.get()
+                    if _ts <= 0 or time.time() - _ts > 5.0:
+                        log("  [战斗] 瞄准误差 5s 没更新（kread/adb 卡住? 上次=%s）" % (
+                            ("%.1fs 前" % (time.time() - _ts)) if _ts > 0 else "从未"))
+                        if time.time() - t0 > 8.0:
+                            log("  [战斗] 瞄准 >8s 没更新 → 判目标骨骼取不到/已死，放弃该目标换下一个")
+                            dead = True
+                            break
+                        try:
+                            import sys as _sys, traceback as _tb
+                            _names = {t.ident: t.name for t in threading.enumerate()}
+                            for _tid, _fr in _sys._current_frames().items():
+                                if _tid == threading.get_ident():
+                                    continue
+                                log("   [栈] %s:\n%s" % (_names.get(_tid, _tid),
+                                    "".join(_tb.format_stack(_fr)[-4:]).rstrip()))
+                        except Exception:
+                            pass
+            except Exception:
+                pass
         time.sleep(0.1)
     stop.set()
     ta.join(timeout=2.0)
@@ -981,7 +1104,17 @@ def walk_to_fixed(pid, cam, mt, main, nav):
     d0 = math.hypot(tx - ppos[0], tz - ppos[2]) / 10.0
     log("主号 (%.1f,%.1f)m → 指定点 (%.1f,%.1f)m 距离 %.1fm，寻路" % (
         ppos[0] / 10, ppos[2] / 10, tx / 10, tz / 10, d0))
-    return walk_to(pid, cam, mt, main, tx, tz, nav, arrive_m=1.0, timeout=240.0)
+    return walk_to(pid, cam, mt, main, tx, tz, nav, arrive_m=2.0, timeout=240.0)
+
+
+def wait_monsters(pid, base, regs, cam, min_count=1, timeout=45.0):
+    """等怪物刷新：反复 classify，直到怪物数 >= min_count（或超时）。返回最后一次 sc。"""
+    t0 = time.time(); sc = classify(pid, base, regs, cam)
+    while len(sc["monsters"]) < min_count and time.time() - t0 < timeout:
+        time.sleep(1.2)
+        sc = classify(pid, base, regs, cam)
+        log("  [等怪] 怪物 %d 个 (%.0fs/%.0fs)" % (len(sc["monsters"]), time.time() - t0, timeout))
+    return sc
 
 
 def stage2_fight(pid, base, regs, cam, mt, nav):
@@ -992,15 +1125,24 @@ def stage2_fight(pid, base, regs, cam, mt, nav):
     print_scene(sc, main["pos"] if main else None)
     if main is None:
         log("没找到主号"); return False
-    log(">>> stage2: 初始扫到怪物 %d 个" % len(sc["monsters"]))
+    log(">>> stage2: 对话完 → 先寻路到指定点，再扫第一波怪")
     if not walk_to_fixed(pid, cam, mt, main, nav):
         log("走不到指定点"); return False
+    sc = wait_monsters(pid, base, regs, cam, 1, 45.0)
+    if sc["main"] is not None:
+        main = sc["main"]
+    log(">>> stage2: 指定点处扫到怪物 %d 个" % len(sc["monsters"]))
+    if not sc["monsters"]:
+        log("到指定点后也没等到怪 → 退出"); return False
     log(">>> 开始锁定开火（%d 个目标）" % len(sc["monsters"]))
     killed = kill_all(pid, base, regs, cam, mt, nav, main, sc["monsters"])
     log(">>> stage2 清完：击杀 %d / 初始 %d" % (killed, len(sc["monsters"])))
     if not walk_to_fixed(pid, cam, mt, main, nav):
         log("走不回指定点"); return False
     sc2 = classify(pid, base, regs, cam)
+    if len(sc2["monsters"]) < 10:
+        log(">>> stage2: 清完后只有 %d 个怪 → 等第二波 15 怪（最多 60s）" % len(sc2["monsters"]))
+        sc2 = wait_monsters(pid, base, regs, cam, 10, 60.0)
     log(">>> stage2 结束，重新扫描：怪物 %d 个" % len(sc2["monsters"]))
     return True
 
@@ -1011,12 +1153,194 @@ def stage3_kill15(pid, base, regs, cam, mt, nav):
     main = sc["main"]
     if main is None:
         log("没找到主号"); return False
+    if len(sc["monsters"]) < 10:
+        log(">>> stage3: 只有 %d 个怪 → 等 15 怪刷新（最多 60s）" % len(sc["monsters"]))
+        sc = wait_monsters(pid, base, regs, cam, 10, 60.0)
+        if sc["main"] is not None:
+            main = sc["main"]
     log(">>> stage3: 扫到怪物 %d 个" % len(sc["monsters"]))
     if not sc["monsters"]:
         log("没扫到怪"); return False
     killed = kill_all(pid, base, regs, cam, mt, nav, main, sc["monsters"])
     log(">>> stage3 清完：击杀 %d / 初始 %d" % (killed, len(sc["monsters"])))
     return True
+
+
+STAGE4_POINT = (408.0, 346.0, -112.0)   # stage4 第一段目标点 (40.8, 34.6, -11.2)m（0.1m 单位）
+
+
+def stage4_first(pid, base, regs, cam, mt, nav, kbd):
+    """stage4 第一部分：stage3 清完 15 怪后 → 寻路到 (40.8,34.6,-11.2)m → 扫 NPC → 寻路过去对话。
+    对话逻辑严格同 stage1（do_talk：3m 停 + 锁胸骨 + OCR 对话按钮 + F 推进 + 血条判据）。"""
+    sc = classify(pid, base, regs, cam)
+    main = sc["main"]
+    print_scene(sc, main["pos"] if main else None)
+    if main is None:
+        log("没找到主号"); return False
+    log(">>> stage4: 清完 15 怪 → 寻路到 (40.8,34.6,-11.2)")
+    if not walk_to(pid, cam, mt, main, STAGE4_POINT[0], STAGE4_POINT[2], nav, arrive_m=2.0, timeout=240.0):
+        log("走不到 stage4 指定点"); return False
+    sc = classify(pid, base, regs, cam)
+    if sc["main"] is not None:
+        main = sc["main"]
+    npc = next((n for n in sc["npcs"] if n["name"].lower() == NPC1_NAME), None)
+    for _ in range(5):
+        if npc is not None:
+            break
+        time.sleep(1.0)
+        sc = classify(pid, base, regs, cam)
+        npc = next((n for n in sc["npcs"] if n["name"].lower() == NPC1_NAME), None)
+    if npc is None:
+        log("stage4: 没扫到 NPC %s" % NPC1_NAME); return False
+    log(">>> stage4: 扫到 NPC %s @(%.1f,%.1f,%.1f) → 寻路过去对话" % (
+        npc["name"], npc["pos"][0] / 10, npc["pos"][1] / 10, npc["pos"][2] / 10))
+    ok = do_talk(pid, cam, mt, kbd, npc, main, nav)
+    log(">>> stage4 第一部分 %s" % ("完成" if ok else "失败"))
+    return ok
+
+
+STAGE4_POINT2 = (798.0, 241.0, -38.0)   # stage4 第二段站位 (79.8, 24.1, -3.8)m（0.1m 单位）
+
+
+def fight_still(pid, cam, ch, mt, timeout=90.0):
+    """站在原地锁定开火：只跑 aim_worker（不追怪、不 kite 后退），等目标死/超时。"""
+    ch.pop("arr", None)
+    stop = threading.Event()
+    stt = maa.LockErr()
+
+    def _aim():
+        try:
+            maa.aim_worker(pid, cam, ch, mt, stt, stop)
+        except Exception:
+            import traceback
+            log("  [错误] aim_worker 异常:\n" + traceback.format_exc())
+
+    ta = threading.Thread(target=_aim, daemon=True)
+    ta.start()
+    t0 = time.time(); dead = False
+    while time.time() - t0 < timeout:
+        if not maa.alive(ch, pid):
+            dead = True; break
+        time.sleep(0.1)
+    stop.set()
+    ta.join(timeout=2.0)
+    mt.stick_off(); mt.fire_up()
+    return dead
+
+
+def _is_m4004(m):
+    """stage4 第二部分的 6 只怪类型：m_4004（后面新刷的 8 只是 m_4003/m_4002/m_4001 等）。"""
+    nm = (m.get("name") or "").lower()
+    return nm.startswith("m_4004") or "\\m_4004\\" in (m.get("model") or "").lower()
+
+
+def stage4_second(pid, base, regs, cam, mt, nav, main):
+    """stage4 第二部分：NPC 对话完 → 寻路到 (79.8,24.1,-3.8)m → 原地不动，
+    无视攻击距离锁定开火打 6 个怪（不追怪、不拉扯）。"""
+    if main is None:
+        sc = classify(pid, base, regs, cam)
+        main = sc["main"]
+    if main is None:
+        log("没找到主号"); return False
+    log(">>> stage4: 对话完 → 寻路到站位 (79.8,24.1,-3.8)")
+    if not walk_to(pid, cam, mt, main, STAGE4_POINT2[0], STAGE4_POINT2[2], nav, arrive_m=2.0, timeout=240.0):
+        log("走不到 stage4 站位"); return False
+    sc0 = wait_monsters(pid, base, regs, cam, 1, 30.0)   # 到站位后等怪刷出来（最多30s）
+    need = sum(1 for m in sc0["monsters"] if _is_m4004(m)) or 6
+    log(">>> stage4 第二部分：站位处扫到 %d 只 m_4004 → 只打这 %d 只 m_4004（新刷的其他类型 8 只留给第三段）" % (need, need))
+    killed = 0; bad = set(); t_all = time.time()
+    while time.time() - t_all < 420.0 and killed < need:
+        if RELOAD_FLAG.is_set():
+            mt.stick_off()
+            log(">>> stage4 第二部分：备弹不足 → 先换弹")
+            reload_now(pid, base, regs, cam, mt, main)
+            log(">>> stage4 第二部分：换弹结束，继续")
+            continue
+        sc = classify(pid, base, regs, cam)
+        mons = [m for m in sc["monsters"] if m["id"] not in bad and _is_m4004(m)]
+        if not mons:
+            break
+        pp = maa.read_node_pos(pid, main)
+        if pp is not None:
+            m = min(mons, key=lambda x: maa.dist2d(x["pos"], pp))
+        else:
+            m = mons[0]
+        d = maa.dist2d(m["pos"], pp) if pp is not None else -1.0
+        log(">>> stage4 原地锁定 0x%04x 名字=%s 距离=%.1fm（无视攻击距离，不追不拉）" % (
+            m["id"], m.get("name", "?"), d))
+        ok = fight_still(pid, cam, m, mt, timeout=90.0)
+        if ok:
+            killed += 1
+            log("   击杀 0x%04x 名字=%s（stage4 原地击杀 %d）" % (m["id"], m.get("name", "?"), killed))
+        else:
+            bad.add(m["id"])
+            log("   没打死/超时 0x%04x 名字=%s" % (m["id"], m.get("name", "?")))
+            if len(bad) >= 6:
+                log("   连续 6 个打不死 → 停止"); break
+    log(">>> stage4 第二部分清怪结束：击杀 %d / 预期 %d" % (killed, need))
+    return True
+
+
+STAGE4_POINT3 = (1343.0, 232.0, -126.0)   # stage4 第三段终点 (134.3, 23.2, -12.6)m（0.1m 单位）
+
+
+def stage4_third(pid, base, regs, cam, mt, nav, main):
+    """stage4 第三段：第二段打完 6 怪后 → 前面刷 8 只新怪 → 边寻路到 (134.3,23.2,-12.6) 边锁定开火，
+    最后到点停下把这 8 个怪打完。
+    实现：走一段(最多12s，walk_to 超时) → 回来重扫，20m 内有怪就停步锁定开火清掉 → 再继续走；
+    到点(<=2m)后原地把剩下的怪逐个锁定开火打完。"""
+    if main is None:
+        sc = classify(pid, base, regs, cam); main = sc["main"]
+    if main is None:
+        log("没找到主号"); return False
+    log(">>> stage4 第三段: 8 只新怪 → 边寻路到 (134.3,23.2,-12.6) 边打，到点停下清完")
+    killed = 0; failed = {}; t_all = time.time()
+    while time.time() - t_all < 480.0:
+        sc = classify(pid, base, regs, cam)
+        if sc["main"] is not None:
+            main = sc["main"]
+        ppos = maa.read_node_pos(pid, main)
+        if ppos is None:
+            time.sleep(0.2); continue
+        monsters = [m for m in sc["monsters"] if failed.get(m["id"], 0) < 2]
+        dpt = maa.dist2d(STAGE4_POINT3, ppos)
+        if dpt <= 2.0:
+            if not monsters:
+                log(">>> stage4 第三段: 已到站位 (%.1f,%.1f)，怪清完 → 击杀 %d" % (
+                    ppos[0] / 10, ppos[2] / 10, killed))
+                return True
+            t = min(monsters, key=lambda m: maa.dist2d(m["pos"], ppos))
+            log(">>> stage4 第三段[站位] 锁定 0x%04x 名字=%s (%.1fm) → 停下打完" % (
+                t["id"], t.get("name", "?"), maa.dist2d(t["pos"], ppos)))
+            mt.stick_off()
+            ok, need_reload = fight_one(pid, cam, t, mt, main, nav, timeout=60)
+            if need_reload:
+                reload_now(pid, base, regs, cam, mt, main); continue
+            if ok:
+                killed += 1
+            else:
+                failed[t["id"]] = failed.get(t["id"], 0) + 1
+                log("   没打死 0x%04x 名字=%s（%d 次）" % (t["id"], t.get("name", "?"), failed[t["id"]]))
+            continue
+        nbl = [m for m in monsters if maa.dist2d(m["pos"], ppos) <= maa.ENGAGE_DIST_M]
+        if nbl:
+            t = min(nbl, key=lambda m: maa.dist2d(m["pos"], ppos))
+            log(">>> stage4 第三段[途中] 锁定 0x%04x 名字=%s (%.1fm) → 停步开火" % (
+                t["id"], t.get("name", "?"), maa.dist2d(t["pos"], ppos)))
+            mt.stick_off()
+            ok, need_reload = fight_one(pid, cam, t, mt, main, nav, timeout=60)
+            if need_reload:
+                reload_now(pid, base, regs, cam, mt, main); continue
+            if ok:
+                killed += 1
+            else:
+                failed[t["id"]] = failed.get(t["id"], 0) + 1
+                log("   没打死 0x%04x 名字=%s（%d 次）" % (t["id"], t.get("name", "?"), failed[t["id"]]))
+            continue
+        # 20m 内没怪 → 朝站位走一段（最多 12s），再回来重扫
+        walk_to(pid, cam, mt, main, STAGE4_POINT3[0], STAGE4_POINT3[2], nav, arrive_m=2.0, timeout=12.0)
+    log(">>> stage4 第三段超时结束：击杀 %d" % killed)
+    return killed > 0
 
 
 def main():
@@ -1077,7 +1401,7 @@ def main():
     threading.Thread(target=ammo_watch, args=(pid, cam), daemon=True).start()
     log(">>> 备弹监控线程已启动（每 5s OCR 一次，<50 随时置换弹标志）")
 
-    todo = [stage] if stage is not None else [1, 2, 3]
+    todo = [stage] if stage is not None else [1, 2, 3, 4]
     npc1 = next((n for n in sc["npcs"] if n["name"].lower() == NPC1_NAME), None)
     if 1 in todo and npc1 is None:
         log("没扫到第一个 NPC %s" % NPC1_NAME); return
@@ -1110,6 +1434,19 @@ def main():
             elif st == 3:
                 ok = stage3_kill15(pid, base, regs, cam, mt, nav)
                 log(">>> stage3 %s" % ("完成" if ok else "失败"))
+                if not ok:
+                    break
+            elif st == 4:
+                ok = stage4_first(pid, base, regs, cam, mt, nav, kbd)
+                log(">>> stage4 第一部分 %s" % ("完成" if ok else "失败"))
+                if ok:
+                    sc4 = classify(pid, base, regs, cam)
+                    ok = stage4_second(pid, base, regs, cam, mt, nav, sc4["main"])
+                log(">>> stage4 第二部分 %s" % ("完成" if ok else "失败"))
+                if ok:
+                    sc4 = classify(pid, base, regs, cam)
+                    ok = stage4_third(pid, base, regs, cam, mt, nav, sc4["main"])
+                log(">>> stage4 %s" % ("完成" if ok else "失败"))
                 if not ok:
                     break
             else:

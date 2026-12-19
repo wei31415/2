@@ -128,18 +128,23 @@ def sh(cmd, timeout=30):
 
 
 def get_pid():
-    for t in sh("pidof " + PKG).split():
-        if t.isdigit():
-            return int(t)
-    return 0
+    """取游戏主进程：pidof 可能返回多个（含已冻结的残留进程），要选有 libclient.so 的那个。"""
+    pids = [t for t in sh("pidof " + PKG).split() if t.isdigit()]
+    for t in pids:
+        try:
+            if "libclient.so" in sh("cat /proc/%s/maps" % t):
+                return int(t)
+        except Exception:
+            pass
+    return int(pids[0]) if pids else 0
 
 
 def kread(pid, addr, n):
-    for _ in range(3):
+    for _ in range(2):
         try:
             o = subprocess.run([ADB, "-s", DEV, "exec-out",
                                 "/data/local/tmp/pclient read %d %x %d" % (pid, addr, n)],
-                               capture_output=True, timeout=20).stdout
+                               capture_output=True, timeout=6).stdout
             if len(o) == n:
                 return o
         except Exception:
@@ -457,12 +462,16 @@ def _parse_chars_batch(pid, xans):
     return out
 
 
+_LAST_FULL = [0.0, None]   # 上次全量扫描时间 / (pid,base) —— 定期全量才能发现新刷的怪
+
+
 def scan_chars(pid, base, regs, fast=True):
     """扫角色。
     fast=True：先验证上次的 XAN 地址缓存（读 8 字节校验 vptr，和相机缓存一个思路）。
     全部缓存地址都还有效 → 直接用（快）；否则回退全量 scan_ptr 并更新缓存。
-    CLI 加 --full-scan 可强制全量。"""
-    if fast and "--full-scan" not in sys.argv:
+    每 4s 强制一次全量（只验旧缓存发现不了新刷出来的怪）。CLI 加 --full-scan 可强制全量。"""
+    _force = (_LAST_FULL[1] != (pid, base)) or (time.time() - _LAST_FULL[0] > 4.0)
+    if fast and "--full-scan" not in sys.argv and not _force:
         cache = load_xan_cache()
         if cache.get("pid") == pid and cache.get("base") == base:
             old = cache.get("xans") or []
@@ -491,6 +500,7 @@ def scan_chars(pid, base, regs, fast=True):
     else:
         hit_list = scan_ptr(pid, regs, base + XAN_OFF)
         print("  [主机] scan_ptr 命中 XAN %d" % len(hit_list))
+    _LAST_FULL[0] = time.time(); _LAST_FULL[1] = (pid, base)
     out = _parse_chars_batch(pid, hit_list)
     save_xan_cache(pid, base, hit_list)
     print("  [全量] XAN 命中 %d → 角色 %d（缓存已更新）" % (len(hit_list), len(out)))
@@ -576,14 +586,14 @@ def raw_xy(sx, sy, maxX=1080, maxY=1920, W=1920, H=1080):
 
 
 def mt_connect():
-    for _ in range(5):
+    for _ in range(3):
         s = None
         try:
             s = socket.create_connection(("127.0.0.1", 1111), timeout=2)
             s.settimeout(1)
             buf = b""
             t = time.time()
-            while b"$" not in buf and time.time() - t < 1.5:
+            while b"$" not in buf and time.time() - t < 0.8:
                 d = s.recv(1024)
                 if not d:
                     break
@@ -894,6 +904,8 @@ def aim_worker(pid, cam, ch, mt, st, stop):
     taps = 0
     last_ok = time.time()
     warned = False
+    swipe_fail_t = 0.0
+    tp_none_since = None
     while not stop.is_set():
         c = cam_read(pid, cam)
         if not c:
@@ -908,8 +920,13 @@ def aim_worker(pid, cam, ch, mt, st, stop):
         last_ok = time.time()
         tp = aim_point(pid, ch)
         if tp is None:
+            if tp_none_since is None:
+                tp_none_since = time.time()
+            elif time.time() - tp_none_since > 2.0 and int(time.time()) % 5 == 0:
+                print("   [瞄准] 目标骨骼取不到（aim_point=None 已 %.1fs）" % (time.time() - tp_none_since))
             time.sleep(0.02)
             continue
+        tp_none_since = None
         dv = [tp[i] - c["pos"][i] for i in range(3)]
         L = math.sqrt(sum(v * v for v in dv))
         if L < 1:
@@ -940,7 +957,10 @@ def aim_worker(pid, cam, ch, mt, st, stop):
             dx = max(-220, min(220, ey / YAW_PER_PX))
             dy = max(-220, min(220, -ep / PITCH_PER_PX))
             if abs(dx) >= 0.7 or abs(dy) >= 0.7:
-                mt.swipe(dx, dy)
+                if not mt.swipe(dx, dy):
+                    if time.time() - swipe_fail_t > 3.0:
+                        swipe_fail_t = time.time()
+                        print("   [输入] swipe 失败（minitouch 断连？正在重连）")
         time.sleep(0.02)
     mt.fire_up()
 
